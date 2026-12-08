@@ -547,10 +547,46 @@ public partial class LobbyServerQueryerV2
 
         string daysString = queryParams.Days;
 
-        if (daysString is "string")
+        if (daysString is "string" || string.IsNullOrWhiteSpace(daysString))
             return;
 
-        Match match = Regex.Match(daysString, @"(?<op>[<>=]{0,2}?)(?<days>\d+)(?<percentage>%)?");
+        // 区间: min-max, min-, -max
+        Match rangeMatch = DaysRangeRegex().Match(daysString);
+        if (rangeMatch.Success)
+        {
+            var minGroup = rangeMatch.Groups["min"];
+            var maxGroup = rangeMatch.Groups["max"];
+            if (!minGroup.Success && !maxGroup.Success)
+            {
+                throw new QueryArgumentException("'Days' syntax error");
+            }
+
+            int? min = null, max = null;
+            if (minGroup.Success)
+            {
+                if (!int.TryParse(minGroup.ValueSpan, out var v))
+                    throw new QueryArgumentException("not a number");
+                min = v;
+            }
+            if (maxGroup.Success)
+            {
+                if (!int.TryParse(maxGroup.ValueSpan, out var v))
+                    throw new QueryArgumentException("not a number");
+                max = v;
+            }
+            if (min > max)
+            {
+                (min, max) = (max, min);
+            }
+
+            if (min is not null)
+                current = current.Where(v => v.DaysInfo?.Day >= min);
+            if (max is not null)
+                current = current.Where(v => v.DaysInfo?.Day <= max);
+            return;
+        }
+
+        Match match = DaysCompareRegex().Match(daysString);
         if (!match.Success)
         {
             throw new QueryArgumentException("'Days' syntax error");
@@ -844,6 +880,12 @@ public partial class LobbyServerQueryerV2
 
     [GeneratedRegex(@"(?<a>(\d+|\*))\.(?<b>\d+|\*)\.(?<c>\d+|\*)\.(?<d>\d+|\*)")]
     private static partial Regex IPRegex();
+
+    [GeneratedRegex(@"^\s*(?<min>\d+)?\s*-\s*(?<max>\d+)?\s*$")]
+    private static partial Regex DaysRangeRegex();
+
+    [GeneratedRegex(@"^\s*(?<op><=|>=|==|<|>|=)?\s*(?<days>\d+)(?<percentage>%)?\s*$")]
+    private static partial Regex DaysCompareRegex();
 }
 
 /// <summary>
@@ -961,7 +1003,8 @@ public record ListQueryParams
     public StringArray? ModsId { get; set; }
 
     /// <summary>
-    /// 根据天数信息查询, 可以使用运算符&lt; &lt;= > >= =
+    /// 根据天数信息查询, 可以使用运算符&lt; &lt;= > >= =<br/>
+    /// 也可以使用区间(包含两端): 10-100, 10- (大于等于10), -100 (小于等于100)
     /// </summary>
     public string? Days { get; set; }
 
