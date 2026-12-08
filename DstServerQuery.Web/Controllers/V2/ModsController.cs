@@ -185,6 +185,10 @@ public class ModsController(
             {
                 throw new Exception("QueryFunc.arg1意外null");
             }
+            // 类型是必须满足的条件, 和搜索文字是 "并且" 的关系
+            if (param.Type is DstModType.Client or DstModType.Server && v.ModInfoLua?.DstModType != param.Type)
+                return new QueryFilterResult(v, false, 0);
+
             if (string.IsNullOrEmpty(text))
                 return new QueryFilterResult(v, true, 0);
 
@@ -214,9 +218,6 @@ public class ModsController(
 
             if (param.IsQueryAuthor is true && IsMatch(v.ModInfoLua?.Author))
                 return new QueryFilterResult(v, true, 6);
-
-            if (param.Type is DstModType.Client or DstModType.Server && v.ModInfoLua?.DstModType == param.Type)
-                return new QueryFilterResult(v, true, 0);
 
             return new QueryFilterResult(v, false, 0);
         }
