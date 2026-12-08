@@ -10,7 +10,8 @@ namespace DstServerQuery.Models.Lobby;
 /// </summary>
 public class LobbyServer : ILobbyServerV1, ILobbyServerV2
 {
-    internal DateTimeOffset _LastUpdate;
+    internal DateTimeOffset _LastUpdate; // 最后一次更新的时间 (简要或详细)
+    internal DateTimeOffset _LastDetailedUpdate; // 最后一次获取详细信息的时间
     internal bool _IsDetailed;
 
     public string? LobbyRegion { get; set; }
@@ -128,8 +129,12 @@ public class LobbyServer : ILobbyServerV1, ILobbyServerV2
     [JsonPropertyName("lanonly")]
     public bool IsLanOnly { get; set; } // 是否仅局域网
 
+    /// <summary>
+    /// 复制简要信息, 不会改变详细信息以及详细信息标志
+    /// </summary>
     public void UpdateFrom(LobbyServer lobbyServer)
     {
+        this._LastUpdate = lobbyServer._LastUpdate;
         this.LobbyRegion = lobbyServer.LobbyRegion;
         this.LobbyPlatform = lobbyServer.LobbyPlatform;
         this.Name = lobbyServer.Name;

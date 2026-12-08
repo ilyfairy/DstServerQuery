@@ -16,17 +16,29 @@ public class HistoryCountService
 {
     private readonly ILogger<HistoryCountService> _logger;
     private readonly IServiceScopeFactory serviceScopeFactory;
-    private readonly Queue<ServerCountInfo> cache = new(10100);
+    private readonly Queue<ServerCountInfo> cache = new(10100); // 后台线程写, 请求线程读, 访问时加锁
     private readonly bool isCountFromPlayers;
 
     public DateTimeOffset LastUpdate { get; private set; }
-    public DateTimeOffset First => cache.FirstOrDefault()?.UpdateDate ?? DateTimeOffset.Now;
-    public IEnumerable<ServerCountInfo> Cache => cache;
+    public DateTimeOffset First
+    {
+        get
+        {
+            lock (cache)
+                return cache.TryPeek(out var first) ? first.UpdateDate : DateTimeOffset.Now;
+        }
+    }
+
+    /// <summary>
+    /// 缓存的快照
+    /// </summary>
+    public ServerCountInfo[] Cache => GetServerHistory();
 
     public HistoryCountService(IServiceScopeFactory serviceScopeFactory, ILogger<HistoryCountService> logger, DstWebConfig config)
     {
         _logger = logger;
         this.serviceScopeFactory = serviceScopeFactory;
+        isCountFromPlayers = config.IsCountFromPlayers;
     }
 
     /// <summary>
@@ -39,11 +51,14 @@ public class HistoryCountService
 
         var day3 = DateTimeOffset.Now - TimeSpan.FromDays(3); //三天前
         var r = await dbContext.ServerHistoryCountInfos.Where(v => v.UpdateDate > day3).AsNoTracking().ToArrayAsync();
-        foreach (var item in r)
+        lock (cache)
         {
-            cache.Enqueue(item);
+            foreach (var item in r.OrderBy(v => v.UpdateDate))
+            {
+                cache.Enqueue(item);
+            }
         }
-        _logger.LogInformation("HistoryCountService 初始缓存个数:{CacheCount}", cache.Count);
+        _logger.LogInformation("HistoryCountService 初始缓存个数:{CacheCount}", r.Length);
     }
 
     private async Task AddAsync(ServerCountInfo info, CancellationToken cancellationToken)
@@ -54,11 +69,13 @@ public class HistoryCountService
         var r = dbContext.ServerHistoryCountInfos.Add(info);
         await dbContext.SaveChangesAsync(cancellationToken);
 
-        cache.Enqueue(info);
-
-        while (cache.Count > 10000)
+        lock (cache)
         {
-            cache.Dequeue();
+            cache.Enqueue(info);
+            while (cache.Count > 10000)
+            {
+                cache.Dequeue();
+            }
         }
 
     }
@@ -108,6 +125,7 @@ public class HistoryCountService
     /// <returns></returns>
     public ServerCountInfo[] GetServerHistory()
     {
-        return cache.ToArray();
+        lock (cache)
+            return cache.ToArray();
     }
 }

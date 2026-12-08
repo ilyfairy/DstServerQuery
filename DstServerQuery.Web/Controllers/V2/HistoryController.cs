@@ -7,7 +7,6 @@ using DstServerQuery.Services;
 using DstServerQuery.Web.Models;
 using DstServerQuery.Web.Models.Http;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using System.Linq.Expressions;
 
@@ -17,7 +16,6 @@ namespace DstServerQuery.Web.Controllers.V2;
 [ApiVersion(2.0)]
 [Route("api/v{version:apiVersion}/[controller]")]
 [Produces("application/json")]
-[EnableRateLimiting("fixed")]
 public class HistoryController : ControllerBase
 {
     private readonly ILogger _logger;
@@ -58,7 +56,7 @@ public class HistoryController : ControllerBase
         var start = DateTimeOffset.FromUnixTimeSeconds(startDateTime);
         var end = DateTimeOffset.FromUnixTimeSeconds(endDateTime);
 
-        if (end - start > TimeSpan.FromDays(3) || start - end < default(TimeSpan))
+        if (end - start > TimeSpan.FromDays(3) || end < start)
         {
             return ResponseBase.BadRequest();
         }
@@ -150,15 +148,7 @@ public class HistoryController : ControllerBase
         {
             return ResponseBase.BadRequest("'Name' is empty");
         }
-        Expression<Func<DstPlayer, bool>> playerExpression;
-        if (name == null)
-        {
-            playerExpression = player => true;
-        }
-        else
-        {
-            playerExpression = player => player.Name.Contains(name);
-        }
+        Expression<Func<DstPlayer, bool>> playerExpression = player => player.Name.Contains(name);
 
         Expression<Func<DstPlayer, bool>> platformExpression;
         if (platform == null)
@@ -174,12 +164,8 @@ public class HistoryController : ControllerBase
 
         var query = dbContext.Players.AsNoTracking().Where(playerExpression).Where(platformExpression);
         var allCount = await query.CountAsync();
-        var maxPageIndex = (int)float.Ceiling((float)allCount / pageCount) - 1;
-
-        if (pageIndex < 0)
-            pageIndex = 0;
-        if (pageIndex > maxPageIndex)
-            pageIndex = maxPageIndex;
+        var maxPageIndex = Math.Max((allCount + pageCount - 1) / pageCount - 1, 0); // 没有结果时为0, 否则Skip负数会报错
+        pageIndex = Math.Clamp(pageIndex, 0, maxPageIndex);
 
         var players = await query
             .OrderBy(v => v.Id)
@@ -252,6 +238,7 @@ public class HistoryController : ControllerBase
         }
 
         var server = await dbContext.ServerHistories
+            .AsNoTracking()
             .FirstOrDefaultAsync(v => v.Id == rowId);
 
         if (server is null)
@@ -285,11 +272,20 @@ public class HistoryController : ControllerBase
             query = query.Include(v => v.Players);
         }
 
-        var items = await query.OrderBy(v => v.DateTime).ToArrayAsync();
+        var items = await query.OrderBy(v => v.DateTime).AsSplitQuery().ToArrayAsync(); // 两个Include不拆分会产生笛卡尔积
+
+        IEnumerable<DstServerHistoryItem> result = items;
+        if (includeDays != true && includePlayers != true)
+        {
+            // 默认每10秒一条, 24小时约8640条. 人数图是阶梯图, 去掉和前一条相同的记录不影响图形, 保留最后一条
+            result = items.Where((v, i) => i == 0 || i == items.Length - 1
+                || v.PlayerCount != items[i - 1].PlayerCount || v.Season != items[i - 1].Season);
+        }
+
         ServerHistoryResponse response = new()
         {
             Server = server,
-            Items = items.Select(v => ServerHistoryItem.From(v))
+            Items = result.Select(ServerHistoryItem.From).ToArray()
         };
 
         return response.ToJsonResult();

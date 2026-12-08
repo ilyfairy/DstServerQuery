@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+﻿using System.Globalization;
 using System.Text.Json.Serialization;
 using DstServerQuery.Converters;
 
@@ -11,15 +11,12 @@ public readonly struct LobbyGuid
 
     public LobbyGuid(ReadOnlySpan<byte> id)
     {
-        try
+        // 无效值为0, 不抛异常
+        if (ulong.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out var value))
         {
-            Value = ulong.Parse(id);
-        }
-        catch (Exception)
-        {
-            throw new Exception("Invalid steam id character");
+            Value = value;
         }
     }
 
-    public override string ToString() => Value.ToString();
+    public override string ToString() => Value.ToString(CultureInfo.InvariantCulture);
 }

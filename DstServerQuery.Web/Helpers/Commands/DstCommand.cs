@@ -17,10 +17,10 @@ public class DstCommand : Command
     public void AddVersion()
     {
         Command versionCommand = new("version", "获取程序版本信息");
-        versionCommand.SetHandler(() =>
+        versionCommand.SetAction(_ =>
         {
             AnsiConsole.WriteLine($"当前的版本: {_versionService.Version?.ToString() ?? "获取失败"}");
         });
-        AddCommand(versionCommand);
+        Subcommands.Add(versionCommand);
     }
 }

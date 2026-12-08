@@ -1,4 +1,5 @@
-﻿using System.Text.Json;
+﻿using System.Globalization;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using DstServerQuery.Models.Lobby;
 
@@ -8,20 +9,27 @@ public class LobbyNumberIdConverter : JsonConverter<LobbyNumberId>
 {
     public override LobbyNumberId Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
     {
-        if(reader.TokenType != JsonTokenType.String)
+        // 无效值返回默认值, 不让整个区域反序列化失败
+        if (reader.TokenType == JsonTokenType.Number)
         {
-            throw new JsonException("不是一个字符串");
+            return reader.TryGetInt64(out var n) ? new LobbyNumberId(n) : default;
+        }
+        if (reader.TokenType != JsonTokenType.String)
+        {
+            reader.Skip();
+            return default;
         }
 
-        if (long.TryParse(reader.ValueSpan, out var number))
+        scoped ReadOnlySpan<byte> value = reader.ValueSpan;
+        Span<byte> buffer = stackalloc byte[128];
+        if (reader.ValueIsEscaped)
         {
-            return new LobbyNumberId(number);
+            if (value.Length > buffer.Length) return default;
+            value = buffer[..reader.CopyString(buffer)];
         }
-        else
-        {
-            throw new JsonException("不是一个数字");
-        }
+        return long.TryParse(value, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var number) ? new LobbyNumberId(number) : default;
     }
+
     public override void Write(Utf8JsonWriter writer, LobbyNumberId value, JsonSerializerOptions options)
     {
         Span<byte> output = stackalloc byte[20];

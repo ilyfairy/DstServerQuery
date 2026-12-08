@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Serilog.Core;
 using Serilog.Events;
 using System.Diagnostics;
@@ -10,6 +11,7 @@ public sealed class RuntimeLogContextEnricher : ILogEventEnricher
 {
     private const string Unknown = "?";
     private static readonly int ProcessId = Environment.ProcessId;
+    private static readonly ConcurrentDictionary<MethodBase, (string? TypeName, string? MethodName)> CallerCache = new();
 
     public void Enrich(LogEvent logEvent, ILogEventPropertyFactory propertyFactory)
     {
@@ -18,10 +20,13 @@ public sealed class RuntimeLogContextEnricher : ILogEventEnricher
         logEvent.AddPropertyIfAbsent(propertyFactory.CreateProperty("ThreadId", Environment.CurrentManagedThreadId));
         logEvent.AddPropertyIfAbsent(propertyFactory.CreateProperty("ProcessId", ProcessId));
 
-        var caller = FindCaller();
+        // 框架自己的日志 (例如每个请求一条的 RequestLoggingMiddleware) 调用栈里找不到有意义的业务方法,
+        // 跳过开销较大的 StackTrace, 只用 SourceContext 的类型名
+        string? sourceContext = GetSourceContext(logEvent);
+        var caller = sourceContext is not null && IsFrameworkSource(sourceContext) ? default : FindCaller();
         // ILogger<T> 会写入 SourceContext，它比调用栈推断更稳定；
         // 静态 Serilog.Log 没有 SourceContext 时，再用调用栈补类型名。
-        string typeName = GetSourceContextTypeName(logEvent) ?? caller.TypeName ?? Unknown;
+        string typeName = (sourceContext is null ? null : GetShortTypeName(sourceContext)) ?? caller.TypeName ?? Unknown;
         string methodName = caller.MethodName ?? Unknown;
 
         logEvent.AddPropertyIfAbsent(propertyFactory.CreateProperty("TypeName", typeName));
@@ -39,10 +44,14 @@ public sealed class RuntimeLogContextEnricher : ILogEventEnricher
                 continue;
             }
 
-            // async/iterator 方法在调用栈里通常显示为 MoveNext，需要还原到用户写的原方法。
-            MethodBase resolvedMethod = ResolveGeneratedMethod(method);
-            Type? resolvedType = GetUserDeclaringType(resolvedMethod.DeclaringType ?? declaringType);
-            return (resolvedType is null ? null : GetShortTypeName(resolvedType), CleanGeneratedMethodName(resolvedMethod.Name));
+            // 还原方法名要反射遍历方法和特性, 按方法缓存结果
+            return CallerCache.GetOrAdd(method, static method =>
+            {
+                // async/iterator 方法在调用栈里通常显示为 MoveNext，需要还原到用户写的原方法。
+                MethodBase resolvedMethod = ResolveGeneratedMethod(method);
+                Type? resolvedType = GetUserDeclaringType(resolvedMethod.DeclaringType ?? method.DeclaringType!);
+                return (resolvedType is null ? null : GetShortTypeName(resolvedType), CleanGeneratedMethodName(resolvedMethod.Name));
+            });
         }
 
         return (null, null);
@@ -93,16 +102,23 @@ public sealed class RuntimeLogContextEnricher : ILogEventEnricher
         return type;
     }
 
-    private static string? GetSourceContextTypeName(LogEvent logEvent)
+    private static string? GetSourceContext(LogEvent logEvent)
     {
         if (logEvent.Properties.TryGetValue("SourceContext", out LogEventPropertyValue? sourceContextValue)
             && sourceContextValue is ScalarValue { Value: string sourceContext }
             && !string.IsNullOrWhiteSpace(sourceContext))
         {
-            return GetShortTypeName(sourceContext);
+            return sourceContext;
         }
 
         return null;
+    }
+
+    private static bool IsFrameworkSource(string sourceContext)
+    {
+        return sourceContext.StartsWith("Microsoft.", StringComparison.Ordinal)
+               || sourceContext.StartsWith("Serilog.", StringComparison.Ordinal)
+               || sourceContext.StartsWith("System.", StringComparison.Ordinal);
     }
 
     private static string GetShortTypeName(Type type)

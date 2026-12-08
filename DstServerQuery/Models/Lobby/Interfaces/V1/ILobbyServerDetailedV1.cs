@@ -42,8 +42,8 @@ public interface ILobbyServerDetailedV1 : ILobbyServerV1
     [JsonPropertyName("DaysInfo")]
     public LobbyDaysInfo? DaysInfo { get; set; } //天数信息
 
-    [JsonPropertyName("WorldGen")]
-    public object? WorldGen { get; set; } //世界配置
+    [JsonIgnore] // 列表里不输出; 详情接口在响应顶层单独返回
+    public LobbyWorldGen[]? WorldGen { get; set; } //世界设置
 
     [JsonPropertyName("Users")]
     public object? Users { get; set; } //始终为null

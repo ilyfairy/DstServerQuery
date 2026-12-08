@@ -34,7 +34,7 @@ public class StringSplitConverter : JsonConverter<string?[]>
                     }
                     else if (reader.TokenType == JsonTokenType.Number)
                     {
-                        arr.Add(reader.GetInt64().ToString());
+                        arr.Add(ToStringJsonConverter.ReadNumberText(ref reader));
                     }
                 }
             }
@@ -42,12 +42,12 @@ public class StringSplitConverter : JsonConverter<string?[]>
         }
         else
         {
-            return JsonSerializer.Deserialize<string[]>(ref reader);
+            return JsonSerializer.Deserialize<string[]>(ref reader, options);
         }
     }
 
     public override void Write(Utf8JsonWriter writer, string?[] value, JsonSerializerOptions options)
     {
-        JsonSerializer.Serialize(writer, value);
+        JsonSerializer.Serialize(writer, value, options);
     }
 }

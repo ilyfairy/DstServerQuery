@@ -68,20 +68,19 @@ public class AppHostedService(ILogger<AppHostedService> _logger,
         }
 
 
-        // 配置GeoIP
+        // 配置GeoIP, 失败时继续启动, 只是服务器没有国家信息
         if (_configuration.GetValue<string>("GeoLite2Path") is string geoLite2Path)
         {
             try
             {
-                _geoIPService.Initialize(geoLite2Path);
-                _logger?.LogInformation("GeoIP初始化成功");
+                _geoIPService.Initialize(Path.Combine(AppContext.BaseDirectory, geoLite2Path)); // 相对路径相对于程序目录
+                DstConverterHelper.GeoIPService = _geoIPService;
+                _logger.LogInformation("GeoIP初始化成功");
             }
             catch (Exception ex)
             {
-                _logger?.LogError(ex, "GeoIP初始化异常");
-                return;
+                _logger.LogError(ex, "GeoIP初始化异常, 服务器将没有国家信息");
             }
-            DstConverterHelper.GeoIPService = _geoIPService;
         }
 
         // 启动服务管理器
@@ -150,7 +149,5 @@ public class AppHostedService(ILogger<AppHostedService> _logger,
         }
         _lobbyServerManager.Dispose();
         _dstModsFileService?.Dispose();
-
-        Serilog.Log.CloseAndFlush();
     }
 }

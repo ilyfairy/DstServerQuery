@@ -40,8 +40,6 @@ public interface ILobbyServerDetailedV2 : ILobbyServerV2
     [JsonPropertyName("DaysInfo")]
     public LobbyDaysInfo? DaysInfo { get; set; } //天数信息
 
-    [JsonPropertyName("WorldGen")]
-    public object? WorldGen { get; set; } //世界配置
 
     [JsonPropertyName("Users")]
     public object? Users { get; set; } //始终为null

@@ -17,6 +17,10 @@ public class GameModeConverter : JsonConverter<LobbyGameMode>
         if (reader.ValueSpan.Length == 0)
             return new(string.Empty);
 
+        // 有转义时 ValueSpan 是转义前的原始字节
+        if (reader.ValueIsEscaped)
+            return new(Cache.GetOrAdd(reader.GetString().AsSpan()));
+
         return new(Cache.GetOrAdd(reader.ValueSpan));
     }
 

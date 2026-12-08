@@ -1,6 +1,7 @@
-﻿using System.Diagnostics;
+﻿using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using DstServerQuery.Helpers;
 using DstServerQuery.Models.Lobby;
 
 namespace DstServerQuery.Converters;
@@ -9,14 +10,22 @@ internal class LobbySteamIdConverter : JsonConverter<LobbySteamId>
 {
     public override LobbySteamId Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
     {
-        if (reader.TokenType != JsonTokenType.String)
-        {
-            throw new JsonException();
-        }
-
         // 90243943705555997
         // P:48001167358525925
         // N:bVUBL4btQjQBAAAAAAAAAAE
+
+        if (reader.TokenType is not (JsonTokenType.String or JsonTokenType.Number))
+        {
+            reader.Skip();
+            return default;
+        }
+
+        // 有转义时需要反转义后再解析
+        if (reader.ValueIsEscaped)
+        {
+            var str = DstConverterHelper.RemovePrefixColon(reader.GetString()!);
+            return new LobbySteamId(Encoding.UTF8.GetBytes(str));
+        }
 
         var valueSpan = reader.ValueSpan;
         if (valueSpan.IndexOf((byte)':') is int index and not -1)

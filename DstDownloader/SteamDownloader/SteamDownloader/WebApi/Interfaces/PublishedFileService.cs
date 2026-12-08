@@ -118,16 +118,9 @@ public class PublishedFileService(SteamSession steamSession) : InterfaceBase(ste
             ];
 
         Uri url = new(WebApiBaseAddress, $"/IPublishedFileService/QueryFiles/v1/?{Utils.MakeQueryParams(kvs)}");
-        try
-        {
-            var stream = await steamSession.HttpClient.GetStreamAsync(url, cancellationToken).ConfigureAwait(false);
-            WebApiResponse<QueryFilesResponse>? response = JsonSerializer.Deserialize<WebApiResponse<QueryFilesResponse>>(stream, JsonOptions);
-            return response?.Response ?? throw new ArgumentNullException("response");
-        }
-        catch (Exception e)
-        {
-            throw;
-        }
+        using var stream = await steamSession.HttpClient.GetStreamAsync(url, cancellationToken).ConfigureAwait(false);
+        var response = await JsonSerializer.DeserializeAsync<WebApiResponse<QueryFilesResponse>>(stream, JsonOptions, cancellationToken).ConfigureAwait(false);
+        return response?.Response ?? throw new ArgumentNullException("response");
     }
 }
 

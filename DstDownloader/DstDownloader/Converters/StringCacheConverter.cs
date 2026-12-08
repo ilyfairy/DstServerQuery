@@ -9,6 +9,8 @@ namespace DstDownloaders.Converters;
 
 public class StringCacheConverter : JsonConverter<string>
 {
+    public const int MaxCacheLength = 64;
+
     public ConcurrentDictionary<string, string> Cache { get; } = new();
     public ConcurrentDictionary<string, string>.AlternateLookup<ReadOnlySpan<char>> CacheAlternateLookup { get; }
 
@@ -28,44 +30,25 @@ public class StringCacheConverter : JsonConverter<string>
             throw new JsonException("不是一个字符串");
         }
 
-        if (reader.ValueSpan.Length < 30)
+        // 只缓存短字符串(标签/选项名等重复率高的), 描述等长字符串不缓存, 否则缓存无限增长
+        if (reader.HasValueSequence || reader.ValueSpan.Length > MaxCacheLength * 3) // UTF8字节数 >= 字符数
         {
-            Span<char> buffer = stackalloc char[30];
-            var len = reader.CopyString(buffer);
-            if (CacheAlternateLookup.TryGetValue(buffer[..len], out var str))
-            {
-                return str;
-            }
-            else
-            {
-                str = new string(buffer[..len]);
-                Cache.TryAdd(str, str);
-                return str;
-            }
+            return reader.GetString();
         }
-        else
+
+        Span<char> buffer = stackalloc char[MaxCacheLength * 3];
+        var len = reader.CopyString(buffer);
+        if (len > MaxCacheLength)
         {
-            var charsCount = Encoding.UTF8.GetCharCount(reader.ValueSpan);
-            var buffer = ArrayPool<char>.Shared.Rent(charsCount);
-            try
-            {
-                var len = reader.CopyString(buffer);
-                if (CacheAlternateLookup.TryGetValue(buffer.AsSpan(0, len), out var str))
-                {
-                    return str;
-                }
-                else
-                {
-                    str = new string(buffer.AsSpan(0, len));
-                    Cache.TryAdd(str, str);
-                    return str;
-                }
-            }
-            finally
-            {
-                ArrayPool<char>.Shared.Return(buffer);
-            }
+            return new string(buffer[..len]);
         }
+        if (CacheAlternateLookup.TryGetValue(buffer[..len], out var str))
+        {
+            return str;
+        }
+        str = new string(buffer[..len]);
+        Cache.TryAdd(str, str);
+        return str;
     }
 
     public override void Write(Utf8JsonWriter writer, string value, JsonSerializerOptions options)

@@ -7,6 +7,6 @@ namespace DstServerQuery.Web.Models.Http;
 /// </summary>
 public class ServerDetailsResponse : ResponseBase
 {
-    public required ILobbyServerDetailedV2 Server { get; set; }
+    public required ILobbyServerDetailsV2 Server { get; set; }
     public required DateTimeOffset LastUpdate { get; set; }
 }

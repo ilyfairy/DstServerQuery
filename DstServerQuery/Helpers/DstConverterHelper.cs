@@ -1,24 +1,19 @@
 ﻿using DstServerQuery.Models;
 using DstServerQuery.Services;
 using MoonSharp.Interpreter;
-using Neo.IronLua;
-using System.Buffers;
 using System.Collections.Concurrent;
-using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.Net;
-using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace DstServerQuery.Helpers;
 
 public static partial class DstConverterHelper
 {
-    private static ConcurrentDictionary<string, string> PlayerColorCache { get; } = new();
-    private static ConcurrentDictionary<string, string>.AlternateLookup<ReadOnlySpan<char>> PlayerColorCacheAlternateLookup { get; }
-    
-    private static ConcurrentDictionary<string, string> PlayerPrefabCache { get; } = new();
-    private static ConcurrentDictionary<string, string>.AlternateLookup<ReadOnlySpan<char>> PlayerPrefabCacheAlternateLookup { get; }
+    private static ConcurrentStringCacheDictionary PlayerColorCache { get; } = new(10_000);
+    private static ConcurrentStringCacheDictionary PlayerPrefabCache { get; } = new(10_000);
 
     public static GeoIPService? GeoIPService { get; set; }
 
@@ -28,11 +23,17 @@ public static partial class DstConverterHelper
         IPAddress = IPAddress.Loopback,
     };
 
-    static DstConverterHelper()
+    // 无法解析的IP, 用 0.0.0.0 (未指定地址) 表示, 不再伪装成127.0.0.1
+    private static readonly IPAddressInfo _unknownAddress = new()
     {
-        PlayerColorCacheAlternateLookup = PlayerColorCache.GetAlternateLookup<ReadOnlySpan<char>>();
-        PlayerPrefabCacheAlternateLookup = PlayerPrefabCache.GetAlternateLookup<ReadOnlySpan<char>>();
-    }
+        CountryInfo = null,
+        IPAddress = IPAddress.Any,
+    };
+
+    // 每轮都会对所有房间解析IP, 缓存GeoIP的查询结果
+    private const int MaxAddressCacheCount = 50_000;
+    private static readonly ConcurrentDictionary<string, IPAddressInfo> _addressCache = new();
+    private static int _addressCacheCount;
 
     [return: NotNullIfNotNull(nameof(str))]
     public static string? RemovePrefixColon(string? str)
@@ -56,28 +57,18 @@ public static partial class DstConverterHelper
         return str;
     }
 
-    [return: NotNullIfNotNull(nameof(worldLevelRawItem))]
-    public static WorldLevelItem[]? WorldLevelRawToArray(Dictionary<string, WorldLevelRawItem>? worldLevelRawItem)
-    {
-        return worldLevelRawItem?.Select(v => WorldLevelItem.FromRaw(v.Value)).ToArray();
-    }
-
     public static IPAddressInfo ParseAddress(string ip)
     {
         if (ip == "127.0.0.1") return _localhost;
 
-        IPAddressInfo info;
+        if (_addressCache.TryGetValue(ip, out var cached)) return cached;
 
         if (IPAddress.TryParse(ip, out IPAddress? ipAddress) is false)
         {
-            return _localhost;
+            return _unknownAddress;
         }
 
-        [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_toString")] // NOTE: unsafe
-        static extern ref string IPAddress_toString(IPAddress ipAddress);
-
-        IPAddress_toString(ipAddress) = ip;
-
+        IPAddressInfo info;
         try
         {
             if (GeoIPService?.TryCity(ipAddress, out var city) == true)
@@ -106,6 +97,13 @@ public static partial class DstConverterHelper
             };
         }
 
+        // GeoIP还没加载时不缓存, 否则加载后也查不到国家
+        if (GeoIPService?.GeoIP is not null && _addressCache.TryAdd(ip, info) && Interlocked.Increment(ref _addressCacheCount) > MaxAddressCacheCount)
+        {
+            _addressCache.Clear();
+            Interlocked.Exchange(ref _addressCacheCount, 0);
+        }
+
         return info;
     }
 
@@ -115,16 +113,18 @@ public static partial class DstConverterHelper
         var dayOk = false;
         var daysElapsedInSeasonOk = false;
         var daysLeftInSeasonOk = false;
+        Span<Range> range2 = [default, default];
         foreach (var item in LuaKeyValuePairRegex().EnumerateMatches(luaDayCode))
         {
             const string Day = "day";
             const string DaysElapsedInSeason = "dayselapsedinseason";
             const string DaysLeftInSeason = "daysleftinseason";
             var span = luaDayCode.Slice(item.Index, item.Length);
-            Span<Range> range2 = [default, default];
-            var testSplitCount = span.Split(range2, '=');
-            Debug.Assert(testSplitCount == 2);
-            var number = int.Parse(span[range2[1]].Trim());
+            span.Split(range2, '=');
+            if (!int.TryParse(span[range2[1]].Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var number))
+            {
+                return null; // 溢出等情况交给Lua解析
+            }
             if (span[range2[0]].Trim().SequenceEqual(Day))
             {
                 dayOk = true;
@@ -151,29 +151,46 @@ public static partial class DstConverterHelper
     public static LobbyDaysInfo? ParseDays(ReadOnlyMemory<char> luaDayCode)
     {
         // fallback
-        LobbyDaysInfo info = new();
-        Table? table = LuaTempEnvironment.Instance.DoChunk(luaDayCode).Table;
-        if(table is null) return null;
+        Table? table = LuaTempEnvironment.Instance.DoChunk(luaDayCode)?.Table;
+        if (table is null) return null;
 
-        info.Day = (int)table.Get("day").Number;
-        info.DaysElapsedInSeason = (int)table.Get("dayselapsedinseason").Number;
-        info.DaysLeftInSeason = (int)table.Get("daysleftinseason").Number;
-        return info;
+        // 缺少的键返回null, 而不是得到0
+        if (GetInt(table, "day") is not { } day ||
+            GetInt(table, "dayselapsedinseason") is not { } daysElapsedInSeason ||
+            GetInt(table, "daysleftinseason") is not { } daysLeftInSeason)
+        {
+            return null;
+        }
+
+        return new LobbyDaysInfo()
+        {
+            Day = day,
+            DaysElapsedInSeason = daysElapsedInSeason,
+            DaysLeftInSeason = daysLeftInSeason,
+        };
+
+        static int? GetInt(Table table, string key) => table.Get(key) is { Type: DataType.Number } v ? (int)v.Number : null;
     }
 
     public static LobbyPlayerInfo[]? ParsePlayers(ReadOnlySpan<char> playerLuaCode)
     {
-        List<LobbyPlayerInfo>? regexPlayers = null;
+        List<LobbyPlayerInfo> players = new();
 
-        Span<Range> ranges = stackalloc Range[8]; // lines
+        Span<Range> ranges = stackalloc Range[16]; // lines
         Span<Range> kvRange = [default, default];
-        bool isRegexFail = false;
+        int lastEnd = -1;
         foreach (var item in PlayerObjectRegex().EnumerateMatches(playerLuaCode))
         {
+            // 玩家块之间只能有空白和逗号, 否则说明有没匹配上的玩家, 交给Lua解析, 避免返回缺人的列表
+            var gap = playerLuaCode[(lastEnd < 0 ? 0 : lastEnd)..item.Index].Trim(LuaSeparators);
+            if (lastEnd < 0 ? !gap.SequenceEqual("return {") : !gap.IsEmpty)
+            {
+                return null;
+            }
+            lastEnd = item.Index + item.Length;
+
             var itemSpan = playerLuaCode.Slice(item.Index, item.Length);
             var lineCount = itemSpan.SplitAny(ranges, ['\r', '\n']);
-            Debug.Assert(lineCount < 8);
-            regexPlayers ??= new();
             LobbyPlayerInfo player = new();
             var colorOk = false;
             var eventLevelOk = false;
@@ -183,151 +200,146 @@ public static partial class DstConverterHelper
             foreach (var range in ranges[..lineCount])
             {
                 var kvItem = itemSpan[range];
-                if (kvItem.Contains('='))
-                {
-                    var testKvSplitLen = kvItem.Split(kvRange, '=');
-                    Debug.Assert(testKvSplitLen == 2);
-                    var k = kvItem[kvRange[0]].Trim();
-                    var v = kvItem[kvRange[1]].Trim().TrimEnd(',');
-                    if (k.SequenceEqual("colour"))
-                    {
-                        var colour = v.Trim('"');
+                if (kvItem.Split(kvRange, '=') != 2) continue; // "{" "}" 行
 
-                        if (PlayerColorCacheAlternateLookup.TryGetValue(colour, out var cachedColor))
-                        {
-                            player.Color = cachedColor;
-                        }
-                        else
-                        {
-                            cachedColor = colour.ToString();
-                            player.Color = cachedColor;
-                            PlayerColorCache.TryAdd(cachedColor, cachedColor);
-                        }
-                        colorOk = true;
-                    }
-                    else if (k.SequenceEqual("eventlevel"))
-                    {
-                        var eventlevel = int.Parse(v);
-                        player.EventLevel = eventlevel;
-                        eventLevelOk = true;
-                    }
-                    else if (k.SequenceEqual("name"))
-                    {
-                        var name = v.Trim('"').ToString();
-                        player.Name = name;
-                        nameOk = true;
-                    }
-                    else if (k.SequenceEqual("netid")) // 可能有冒号
-                    {
-                        var netid = DstConverterHelper.RemovePrefixColon(v.Trim('"')).ToString();
-                        player.NetId = netid;
-                        netIdOk = true;
-                    }
-                    else if (k.SequenceEqual("prefab"))
-                    {
-                        var prefab = v.Trim('"');
-                        if (PlayerPrefabCacheAlternateLookup.TryGetValue(prefab, out var cachedPrefab))
-                        {
-                            player.Prefab = cachedPrefab;
-                        }
-                        else
-                        {
-                            cachedPrefab = prefab.ToString();
-                            player.Prefab = cachedPrefab;
-                            PlayerPrefabCache.TryAdd(cachedPrefab, cachedPrefab);
-                        }
-                        prefabOk = true;
-                    }
+                var k = kvItem[kvRange[0]].Trim();
+                var v = kvItem[kvRange[1]].Trim().TrimEnd(',');
+                if (k.SequenceEqual("eventlevel"))
+                {
+                    eventLevelOk = int.TryParse(v, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var eventlevel);
+                    player.EventLevel = eventlevel;
+                    continue;
+                }
+
+                // 其余都是字符串, 只去掉首尾各一个引号 (Trim('"') 会把名字末尾的转义引号也去掉)
+                if (v.Length < 2 || v[0] != '"' || v[^1] != '"') return null;
+                v = v[1..^1];
+                if (k.SequenceEqual("colour"))
+                {
+                    player.Color = PlayerColorCache.GetOrAdd(v);
+                    colorOk = true;
+                }
+                else if (k.SequenceEqual("name"))
+                {
+                    if (UnescapeLuaString(v) is not { } name) return null;
+                    player.Name = name;
+                    nameOk = true;
+                }
+                else if (k.SequenceEqual("netid")) // 可能有冒号
+                {
+                    if (UnescapeLuaString(v) is not { } netId) return null;
+                    player.NetId = RemovePrefixColon(netId);
+                    netIdOk = true;
+                }
+                else if (k.SequenceEqual("prefab"))
+                {
+                    player.Prefab = PlayerPrefabCache.GetOrAdd(v); // 没有选择角色时为空字符串
+                    prefabOk = true;
                 }
             }
-            var isAllOk = colorOk && eventLevelOk && nameOk && netIdOk && prefabOk;
-            Debug.Assert(isAllOk);
-            if (isAllOk)
+
+            if (!(colorOk && eventLevelOk && nameOk && netIdOk && prefabOk))
             {
-                regexPlayers.Add(player);
+                return null;
             }
-            else
-            {
-                isRegexFail = true;
-                break;
-            }
+            players.Add(player);
         }
 
-        if (!isRegexFail && regexPlayers != null) // 没有匹配失败 && 有匹配项
+        // 没有匹配项, 或者最后一个玩家后面还有其他内容
+        if (lastEnd < 0 || !playerLuaCode[lastEnd..].Trim(LuaSeparators).SequenceEqual("}"))
         {
-            return regexPlayers.ToArray();
+            return null;
         }
 
-        return null;
+        return players.ToArray();
     }
 
     public static LobbyPlayerInfo[]? ParsePlayers(ReadOnlyMemory<char> playerLuaCode)
     {
         // fallback
-        if (playerLuaCode.Equals("return {  }")) //玩家列表是空的
+        if (playerLuaCode.Span.SequenceEqual("return {  }")) //玩家列表是空的
         {
             return [];
         }
 
         //将lua解析为LuauTable
-        Table? table = null;
-        table = LuaTempEnvironment.Instance.DoChunk(playerLuaCode)?.Table; // may throw
+        Table? table = LuaTempEnvironment.Instance.DoChunk(playerLuaCode)?.Table;
         if (table == null)
             return null;
 
-        var players = new LobbyPlayerInfo[table.Length];
-        int index = 0;
-        foreach (var item in table.Values.Select(v => v.Table))
+        List<LobbyPlayerInfo> players = new(table.Length);
+        foreach (var value in table.Values)
         {
+            if (value.Table is not { } item) continue;
+
             LobbyPlayerInfo info = new();
             info.Color = item.Get("colour").String ?? "000000"; //玩家文字颜色
-            info.EventLevel = (int)(item.Get("eventlevel")?.Number ?? -1);
+            info.EventLevel = item.Get("eventlevel") is { Type: DataType.Number } eventLevel ? (int)eventLevel.Number : -1;
             info.Name = item.Get("name").String ?? ""; //玩家名
-
-            string? netidtemp = item.Get("netid").String; //玩家ID
-
-            Debug.Assert(netidtemp != null, "玩家ID不明确");
-
-            //分割ID只需要后半部分
-            info.NetId = RemovePrefixColon(netidtemp);
-
+            info.NetId = RemovePrefixColon(item.Get("netid").String) ?? ""; //玩家ID, 分割ID只需要后半部分
             info.Prefab = item.Get("prefab").String ?? ""; //玩家选择的角色, 如果没有选择角色则为空字符串
-            players[index++] = info;
+            players.Add(info);
         }
 
-        return players;
+        return players.ToArray();
     }
 
-    [return: NotNullIfNotNull(nameof(tagsString))]
-    public static ReadOnlyMemory<char>[]? ParseTagsAsMemory(string? tagsString)
+    /// <summary>
+    /// 处理Lua字符串的常见转义 (%q 的输出格式), 遇到不支持的转义返回null
+    /// </summary>
+    private static string? UnescapeLuaString(ReadOnlySpan<char> str)
     {
-        if (tagsString is null) return null;
-        if (tagsString.Length == 0) return [];
+        if (!str.Contains('\\')) return str.ToString();
 
-        var span = tagsString.AsSpan();
-        var tagsMaxCount = Utils.GetCharCount(tagsString, ',') + 1;
-        Span<Range> ranges = tagsMaxCount < 512 ? stackalloc Range[tagsMaxCount] : new Range[tagsMaxCount];
-        var tagsCount = span.Split(ranges, ',', StringSplitOptions.RemoveEmptyEntries);
-        var tags = new ReadOnlyMemory<char>[tagsCount];
-
-        for (int i = 0; i < tagsCount; i++)
+        StringBuilder sb = new(str.Length);
+        for (int i = 0; i < str.Length; i++)
         {
-            var range = ranges[i];
-            var tagMemory = tagsString.AsMemory(range.Start.Value, range.End.Value - range.Start.Value).Trim();
-            tags[i] = tagMemory;
+            var c = str[i];
+            if (c != '\\')
+            {
+                sb.Append(c);
+                continue;
+            }
+
+            if (++i >= str.Length) return null;
+            c = str[i];
+            switch (c)
+            {
+                case '"' or '\'' or '\\':
+                    sb.Append(c);
+                    break;
+                case 'n':
+                    sb.Append('\n');
+                    break;
+                case 'r':
+                    sb.Append('\r');
+                    break;
+                case 't':
+                    sb.Append('\t');
+                    break;
+                case >= '0' and <= '9': // \ddd
+                    int number = 0;
+                    int end = Math.Min(i + 3, str.Length);
+                    for (; i < end && char.IsAsciiDigit(str[i]); i++)
+                    {
+                        number = number * 10 + (str[i] - '0');
+                    }
+                    i--;
+                    if (number > 255) return null;
+                    sb.Append((char)number);
+                    break;
+                default:
+                    return null;
+            }
         }
-        return tags;
+        return sb.ToString();
     }
 
-    [GeneratedRegex(@"return\s*\{\s*day\s*=\s*(\d+)\s*,\s*dayselapsedinseason\s*=\s*(\d+)\s*,\s*daysleftinseason\s*=\s*(\d+)\s*\}")]
-    private static partial Regex DayRegex();
+    private const string LuaSeparators = " \t\r\n,";
 
-    [GeneratedRegex(@"workshop\-(\d+)")]
-    private static partial Regex WorkshopRegex();
-
-    [GeneratedRegex(@"([a-z]+)\s*=\s*(\d+)")]
+    [GeneratedRegex(@"([a-z]+)\s*=\s*([0-9]+)")]
     private static partial Regex LuaKeyValuePairRegex();
 
-    [GeneratedRegex("""{[\n\s]*colour="[a-zA-Z0-9]+",[\n\s]*eventlevel=\d+,[\n\s]*name=".+",[\n\s]*netid=".+",[\n\s]*prefab=".+"[\n\s]*}""")]
+    [GeneratedRegex("""\{\s*colour="[a-zA-Z0-9]*",\s*eventlevel=-?[0-9]+,\s*name=".*",\s*netid=".*",\s*prefab=".*"\s*\}""")]
     private static partial Regex PlayerObjectRegex();
 }

@@ -47,10 +47,8 @@ public class WebModsInfo : WebModsInfoLite
 
     public WebModsInfo(DstModStore store, PublishedFileServiceLanguage? language) : base(store, language)
     {
-        AuthorSteamId = store.SteamModInfo!.CreatorSteamId;
-        IsUGC = store.SteamModInfo.IsUGC;
         Size = store.ExtInfo.Size;
-        View = new((int)store.SteamModInfo.Views,
+        View = new((int)store.SteamModInfo!.Views,
             (int)store.SteamModInfo.Subscriptions,
             (int)store.SteamModInfo.Favorited,
             store.SteamModInfo.CommentsPublic);

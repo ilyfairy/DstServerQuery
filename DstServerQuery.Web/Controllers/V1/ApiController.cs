@@ -8,7 +8,6 @@ using DstServerQuery.Models.Lobby.Interfaces.V1;
 using DstServerQuery.Services;
 using DstServerQuery.Web.Helpers.ServerQueryer;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.AspNetCore.RateLimiting;
 using System.Net.Mime;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -20,7 +19,6 @@ namespace DstServerQuery.Web.Controllers.V1;
 [ApiVersion(1.0)]
 [Route("api/v{version:apiVersion}")]
 [Route("api")]
-[EnableRateLimiting("fixed")]
 public partial class ApiController : ControllerBase
 {
     private readonly ILogger<ApiController> _logger;
@@ -84,9 +82,16 @@ public partial class ApiController : ControllerBase
             return Content(@"{""msg"":""error""}", "application/json"); //参数为空
         }
 
-        CancellationTokenSource cts = new();
-        cts.CancelAfter(15000);
-        LobbyServerDetailed? info = await _lobbyServerManager.GetDetailedByRowIdAsync(id, forceUpdate, cts.Token);
+        using var cts = new CancellationTokenSource(15000);
+        LobbyServerDetailed? info;
+        try
+        {
+            info = await _lobbyServerManager.GetDetailedByRowIdAsync(id, forceUpdate, cts.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            return new ContentResult() { Content = @"{""msg"":""timeout""}", ContentType = "application/json", StatusCode = 504 };
+        }
 
         if (info == null)
         {
@@ -110,11 +115,11 @@ public partial class ApiController : ControllerBase
     {
         var queryKey = Request.Query.Select(v => new KeyValuePair<string, string>(v.Key, v.Value.FirstOrDefault())).ToList();
 
-        LobbyServerQueryerV1 queryer = new(_lobbyServerManager.GetCurrentServers(), queryKey, _lobbyServerManager.LastUpdate);
+        LobbyServerQueryerV1 queryer = new(_lobbyServerManager.GetCurrentServers(), queryKey, _lobbyServerManager.LastUpdate, _dstVersion.Version);
         queryer.Query();
 
         string query = string.Join("&", queryKey.Select(v => $"{v.Key}={v.Value}"));
-        _logger.LogInformation("查询服务器 Count:{Count} Query:{Query}", queryer.Result.Count, query);
+        _logger.LogDebug("查询服务器 Count:{Count} Query:{Query}", queryer.Result.Count, query);
 
         return Content(queryer.ToJson(_v1JsonOptions), "application/json");
     }

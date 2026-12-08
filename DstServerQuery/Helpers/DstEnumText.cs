@@ -1,4 +1,5 @@
-﻿using System.Diagnostics.CodeAnalysis;
+﻿using System.Collections.Frozen;
+using System.Diagnostics.CodeAnalysis;
 using DstServerQuery.Models;
 
 namespace DstServerQuery.Helpers;
@@ -8,7 +9,8 @@ namespace DstServerQuery.Helpers;
 /// </summary>
 public class DstEnumText : Dictionary<Enum, string>
 {
-    public static DstEnumText Instance => new Lazy<DstEnumText>(() => new DstEnumText()
+    // 只读的静态实例, 原来每次访问都会新建字典
+    public static DstEnumText Instance { get; } = new DstEnumText()
     {
         { Day.@default, "默认" },
         { Day.longday, "长白天" },
@@ -117,7 +119,7 @@ public class DstEnumText : Dictionary<Enum, string>
         { PrefabswapsStart.@default, "默认" },
         { PrefabswapsStart.highly_random, "非常随机" },
 
-    }).Value;
+    };
 
     private DstEnumText() { }
 
@@ -140,7 +142,7 @@ public class DstEnumText : Dictionary<Enum, string>
     }
 
 
-    private readonly Dictionary<string, string> stringEnum = new(StringComparer.OrdinalIgnoreCase)
+    private static readonly FrozenDictionary<string, string> stringEnum = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
     {
         { "unknown", "未知" },
         { "survival", "生存" },
@@ -166,7 +168,7 @@ public class DstEnumText : Dictionary<Enum, string>
         { "madness", "疯狂" },
         { "competitive", "竞争" },
         { "oceanfishing", "海钓" },
-    };
+    }.ToFrozenDictionary(StringComparer.OrdinalIgnoreCase);
 
     public string GetFromString(string str, string @default)
     {

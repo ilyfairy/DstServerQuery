@@ -28,6 +28,25 @@ public class DstModsFileService : IDisposable
 
     public TimeSpan CacheExpiration { get; set; } = TimeSpan.FromSeconds(60);
 
+    // 不存在的Mod, 避免每次请求都访问Steam WebApi; 不放进_cache防止任意id让_cache无限增长
+    private readonly ConcurrentDictionary<ulong, DateTimeOffset> _notFoundCache = new();
+    public TimeSpan NotFoundCacheExpiration { get; set; } = TimeSpan.FromMinutes(10);
+
+    // 同一个Mod目录的读写(Web下载和后台更新)需要拿同一把锁; 按id分段, 锁数量固定
+    private readonly SemaphoreSlim[] _modLocks = Enumerable.Range(0, 64).Select(_ => new SemaphoreSlim(1)).ToArray();
+
+    /// <summary>
+    /// 非UGC Mod zip文件大小上限
+    /// </summary>
+    public long MaxModFileSize { get; set; } = 1024L * 1024 * 1024;
+    public long MaxModInfoFileSize { get; set; } = 1024 * 1024;
+    public long MaxModMainFileSize { get; set; } = 16 * 1024 * 1024;
+
+    /// <summary>
+    /// 日志回调(消息, 异常), 用于记录后台更新中被跳过的错误
+    /// </summary>
+    public Action<string, Exception?>? Logger { get; set; }
+
     public string ModsRoot { get; set; }
     public string StoreFileName { get; init; } = ".store.json";
     public string ManifestFileName { get; init; } = ".manifest.bin";
@@ -42,8 +61,6 @@ public class DstModsFileService : IDisposable
     public bool IsDefaultIncludeManifest { get; set; } = false;
 
     public JsonSerializerOptions JsonOptions { get; }
-
-    private Script _lua;
 
     public Func<Uri, Uri>? FileUrlProxy => DstSession.FileUrlProxy;
 
@@ -80,31 +97,14 @@ public class DstModsFileService : IDisposable
 
         LexerGlobalOptions.IgnoreInvalid = InvalidEscapeHandling.Keep;
         LexerGlobalOptions.UnexpectedSymbolHandling = UnexpectedSymbolHandling.Ignore;
-        LexerGlobalOptions.PatternMaxCalls = 10000;
-
-        _lua = CreateScript();
+        LexerGlobalOptions.PatternMaxCalls = 200; // lua默认值; 模式匹配是C#递归, 调大会被恶意模式打爆栈
 
         Cache = new(this);
 
         Directory.CreateDirectory(modsRootDirectory);
     }
 
-    private Script CreateScript()
-    {
-        Script script = new(CoreModules.String | CoreModules.Math | CoreModules.Json | CoreModules.Bit32 | CoreModules.Table | CoreModules.TableIterators | CoreModules.Metatables | CoreModules.Basic, fastStackSize: 16384);
-        script.Globals["locale"] = "zh";
-
-        script.DoString("""
-            ChooseTranslationTable = function(tbl)
-            	return tbl[locale] or tbl[1]
-            end
-            """.AsMemory());
-
-        script.Options.DebugPrint = v => { };
-        script.DebuggerEnabled = false;
-
-        return script;
-    }
+    private SemaphoreSlim GetModLock(ulong workshopId) => _modLocks[workshopId % (ulong)_modLocks.Length];
 
     public async Task InitializeAsync()
     {
@@ -124,13 +124,16 @@ public class DstModsFileService : IDisposable
 
     public async Task RunUpdateAllAsync(Action<UpdateProgressArgs>? progress, CancellationToken cancellationToken = default)
     {
-        AppDepotKey ??= await DstSession.Steam.GetDepotKeyAsync(DstSession.AppId, DstSession.AppId);
+        AppDepotKey ??= await DstSession.Steam.GetDepotKeyAsync(DstSession.AppId, DstSession.AppId, cancellationToken);
 
         await Parallel.ForEachAsync(FastGetAllMods(cancellationToken), new ParallelOptions()
         {
             MaxDegreeOfParallelism = 5,
+            CancellationToken = cancellationToken,
         }, async (item, cancellationToken) =>
         {
+            var modLock = GetModLock(item.WorkshopId);
+            await modLock.WaitAsync(cancellationToken);
             try
             {
                 if (item.IsValid is false)
@@ -156,7 +159,7 @@ public class DstModsFileService : IDisposable
                 store = GetOrVerifyStore(item.WorkshopId, item.UpdatedTime);
                 if (isExists && store != null)
                 {
-                    var isInfoUpdate = await EnsureSteamInfoUpdateAsync(store, item);
+                    var isInfoUpdate = await EnsureSteamInfoUpdateAsync(store, item, cancellationToken);
                     if (isInfoUpdate)
                     {
                         InsertCache(store);
@@ -209,49 +212,45 @@ public class DstModsFileService : IDisposable
                     }
                 }
             }
-            catch (Exception e)
+            finally
             {
-                throw;
+                modLock.Release();
             }
-
         });
     }
 
     public async Task RunUpdateSteamInfoAsync(CancellationToken cancellationToken = default)
     {
-        await Parallel.ForEachAsync(FastParallelGetAllMods(cancellationToken), new ParallelOptions()
+        await Parallel.ForEachAsync(FastGetAllMods(cancellationToken), new ParallelOptions()
         {
             MaxDegreeOfParallelism = 5,
+            CancellationToken = cancellationToken,
         }, async (item, cancellationToken) =>
         {
             if (item.IsValid is false)
                 return;
 
-            bool isExists = false;
-            DstModStore? store = null;
+            var modLock = GetModLock(item.WorkshopId);
+            await modLock.WaitAsync(cancellationToken);
+            try
             {
-                var modsPath = Path.Combine(ModsRoot, item.WorkshopId.ToString());
-                var storeFilePath = Path.Combine(modsPath, StoreFileName);
-                isExists = File.Exists(storeFilePath);
-            }
-            if (_cache.TryGetValue(item.WorkshopId, out var storeCache))
-            {
-                store = storeCache.Store;
-            }
-            else
-            {
-                store = GetOrVerifyStore(item.WorkshopId, item.UpdatedTime);
-            }
+                var store = _cache.TryGetValue(item.WorkshopId, out var storeCache) && storeCache.Store != null
+                    ? storeCache.Store
+                    : GetOrVerifyStore(item.WorkshopId, item.UpdatedTime);
 
-            if (isExists && store != null)
-            {
-                var isInfoUpdate = await EnsureSteamInfoUpdateAsync(store, item);
-                if (isInfoUpdate)
+                if (store != null && await EnsureSteamInfoUpdateAsync(store, item, cancellationToken))
                 {
                     InsertCache(store);
                     SaveToFile(store);
                 }
-                return;
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                Logger?.Invoke($"更新SteamInfo失败 WorkshopId:{item.WorkshopId}", ex);
+            }
+            finally
+            {
+                modLock.Release();
             }
         });
     }
@@ -259,27 +258,45 @@ public class DstModsFileService : IDisposable
 
     public async Task RunUpdateMultiLanguageDescriptionAsync(CancellationToken cancellationToken = default)
     {
-        if (IsEnableMultiLanguage)
+        if (!IsEnableMultiLanguage)
+            return;
+
+        // 每种语言单独用cursor顺序查询, 语言之间并行
+        await Task.WhenAll(Enum.GetValues<PublishedFileServiceLanguage>().Select(language => Task.Run(async () =>
         {
-            await foreach (var item in FastParallelGetAllMultiLanguageDescription(cancellationToken))
+            await foreach (var item in GetAllMultiLanguageDescription(language, cancellationToken))
             {
-                try
-                {
-                    var store = GetOrVerifyStore(item.WorkshopId);
-                    if (store == null)
-                        continue;
-
-                    InsertCache(store);
-
-                    store.ExtInfo.MultiLanguage ??= new();
-                    store.ExtInfo.MultiLanguage[item.Lanauage] = item.Data;
-
-                    SaveToFile(store);
-                }
-                catch (Exception)
-                {
-                }
+                await UpdateMultiLanguageAsync(item.WorkshopId, language, item.Data, cancellationToken);
             }
+        }, cancellationToken)));
+    }
+
+    private async Task UpdateMultiLanguageAsync(ulong workshopId, PublishedFileServiceLanguage language, DstModStore.MutiLanguage data, CancellationToken cancellationToken)
+    {
+        var modLock = GetModLock(workshopId);
+        await modLock.WaitAsync(cancellationToken);
+        try
+        {
+            var store = _cache.TryGetValue(workshopId, out var cache) && cache.Store != null ? cache.Store : GetOrVerifyStore(workshopId);
+            if (store == null)
+                return;
+
+            // 内容没变就不重写文件
+            if (store.ExtInfo.MultiLanguage?.GetValueOrDefault(language) is { } old && old.Name == data.Name && old.Description == data.Description)
+                return;
+
+            store.ExtInfo.MultiLanguage ??= new();
+            store.ExtInfo.MultiLanguage[language] = data;
+            InsertCache(store);
+            SaveToFile(store);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Logger?.Invoke($"更新多语言描述失败 WorkshopId:{workshopId} Language:{language}", ex);
+        }
+        finally
+        {
+            modLock.Release();
         }
     }
 
@@ -295,7 +312,7 @@ public class DstModsFileService : IDisposable
     /// <param name="store"></param>
     /// <param name="steamModInfo"></param>
     /// <returns>更新了则为true</returns>
-    public async Task<bool> EnsureSteamInfoUpdateAsync(DstModStore store, SteamModInfo steamModInfo)
+    public async Task<bool> EnsureSteamInfoUpdateAsync(DstModStore store, SteamModInfo steamModInfo, CancellationToken cancellationToken = default)
     {
         if (store.SteamModInfo == steamModInfo)
             return false;
@@ -348,11 +365,11 @@ public class DstModsFileService : IDisposable
         }
         if(isPreviewUpdate || store.ExtInfo.PreviewImageType is null) // 获取预览图类型
         {
-            if (info.details.PreviewUrl is { } url)
+            if (other.details.PreviewUrl is { } url)
             {
                 try
                 {
-                    var imageType = await GetPreviewImageTypeAsync(url).ConfigureAwait(false);
+                    var imageType = await GetPreviewImageTypeAsync(url, cancellationToken).ConfigureAwait(false);
                     if (store.ExtInfo.PreviewImageType != imageType)
                     {
                         store.ExtInfo.PreviewImageType = imageType;
@@ -420,18 +437,20 @@ public class DstModsFileService : IDisposable
     {
         try
         {
-            var requestMessage = new HttpRequestMessage(HttpMethod.Head, url);
-            var response = await DstSession.Steam.HttpClient.SendAsync(requestMessage, cancellationToken).ConfigureAwait(false);
-            response.EnsureSuccessStatusCode();
-            return response.Content.Headers.ContentType?.MediaType ?? null;
+            return await GetContentTypeAsync(HttpMethod.Head).ConfigureAwait(false);
         }
-        catch (Exception)
+        catch (Exception) when (!cancellationToken.IsCancellationRequested)
         {
-            var requestMessage = new HttpRequestMessage(HttpMethod.Get, url);
-            var response = await DstSession.Steam.HttpClient.SendAsync(requestMessage,  HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+            // 部分服务器不支持HEAD, 用GET只读响应头
+            return await GetContentTypeAsync(HttpMethod.Get).ConfigureAwait(false);
+        }
+
+        async Task<string?> GetContentTypeAsync(HttpMethod method)
+        {
+            using var requestMessage = new HttpRequestMessage(method, url);
+            using var response = await DstSession.Steam.HttpClient.SendAsync(requestMessage, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
-            return response.Content.Headers.ContentType?.MediaType ?? null;
-            throw;
+            return response.Content.Headers.ContentType?.MediaType;
         }
     }
 
@@ -441,7 +460,6 @@ public class DstModsFileService : IDisposable
             throw new Exception("无效Mod");
 
         var dir = Path.Combine(ModsRoot, steamModInfo.WorkshopId.ToString());
-        string storeFilePath = Path.Combine(dir, StoreFileName);
         string manifestFilePath = Path.Combine(dir, ManifestFileName);
         string modinfoFilePath = Path.Combine(dir, ModInfoLuaFileName);
         string modmainFilePath = Path.Combine(dir, ModMainLuaFileName);
@@ -449,7 +467,7 @@ public class DstModsFileService : IDisposable
         DstModStore store = new();
 
         store.WorkshopId = steamModInfo.WorkshopId;
-        store.SteamModInfo = await DstSession.GetModInfoAsync(steamModInfo.WorkshopId);
+        store.SteamModInfo = await DstSession.GetModInfoAsync(steamModInfo.WorkshopId, cancellationToken);
         store.UpdatedTime = steamModInfo.UpdatedTime;
 
         Directory.CreateDirectory(dir);
@@ -460,8 +478,9 @@ public class DstModsFileService : IDisposable
 
             var manifest = await DstSession.Steam.GetDepotManifestAsync(DstSession.AppId, DstSession.AppId, steamModInfo.details.HContentFile, "public", cancellationToken);
 
-            var modinfoFileData = manifest.Files!.FirstOrDefault(v => v.FileName == ModInfoLuaFileName);
-            var modmainFileData = manifest.Files!.FirstOrDefault(v => v.FileName == ModMainLuaFileName);
+            // 超过大小上限的文件当作不存在
+            var modinfoFileData = manifest.Files!.FirstOrDefault(v => v.FileName == ModInfoLuaFileName && IsLuaFileSizeValid(steamModInfo.WorkshopId, v.FileName, (long)v.TotalSize, MaxModInfoFileSize));
+            var modmainFileData = manifest.Files!.FirstOrDefault(v => v.FileName == ModMainLuaFileName && IsLuaFileSizeValid(steamModInfo.WorkshopId, v.FileName, (long)v.TotalSize, MaxModMainFileSize));
 
             List<DepotManifest.FileData> fileList = new();
 
@@ -513,7 +532,7 @@ public class DstModsFileService : IDisposable
             if (fileValied is false)
                 throw new Exception("文件损坏");
 
-            MemoryStream ms = new();
+            using MemoryStream ms = new();
             manifest.Serialize(ms);
             ms.Position = 0;
 
@@ -527,95 +546,141 @@ public class DstModsFileService : IDisposable
         {
             if (steamModInfo.FileUrl is null)
                 throw new Exception("文件URL为空");
+            if (steamModInfo.FileSize > (ulong)MaxModFileSize)
+                throw new InvalidDataException($"Mod文件大小{steamModInfo.FileSize}超过上限{MaxModFileSize}");
 
-            var response = await DstSession.Steam.HttpClient.GetAsync(FileUrlProxy?.Invoke(steamModInfo.FileUrl) ?? steamModInfo.FileUrl, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(10 + steamModInfo.FileSize / (200.0 * 1024))); // 10s + 200KB/s
 
-            nint unmanagedPtr = 0;
-            unsafe Stream GetStream()
+            using var response = await DstSession.Steam.HttpClient.GetAsync(FileUrlProxy?.Invoke(steamModInfo.FileUrl) ?? steamModInfo.FileUrl, HttpCompletionOption.ResponseHeadersRead, timeoutCts.Token);
+            response.EnsureSuccessStatusCode();
+
+            // 小文件放内存, 大文件放临时文件, 避免并发下载大Mod占用大量内存
+            await using Stream zipCacheStream = steamModInfo.FileSize <= 16 * 1024 * 1024
+                ? new MemoryStream()
+                : new FileStream(Path.Combine(dir, $".download.{Guid.NewGuid():N}.tmp"), FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 81920, FileOptions.DeleteOnClose | FileOptions.Asynchronous);
+            using (var responseStream = await response.Content.ReadAsStreamAsync(timeoutCts.Token))
             {
-                if (steamModInfo.FileSize < 85000)
-                {
-                    return new MemoryStream((int)steamModInfo.FileSize);
-                }
-                else
-                {
-                    var ptr = NativeMemory.Alloc((nuint)(steamModInfo.FileSize));
-                    unmanagedPtr = (nint)ptr;
-                    return new UnmanagedMemoryStream((byte*)ptr, (long)steamModInfo.FileSize, (long)steamModInfo.FileSize, FileAccess.ReadWrite);
-                }
+                await CopyWithLimitAsync(responseStream, zipCacheStream, MaxModFileSize, null, timeoutCts.Token);
             }
+            zipCacheStream.Position = 0;
 
-            try
-            {
-                using Stream zipCacheStream = GetStream();
-
-                var cts = new CancellationTokenSource();
-                cts.CancelAfter(10_000 + ((int)steamModInfo.FileSize / 1024 * 5)); // 10s + 200KB/s
-                await response.Content.CopyToAsync(zipCacheStream, CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, cts.Token).Token);
-                response.Dispose();
-
-                using ZipArchive zip = new(zipCacheStream, ZipArchiveMode.Read);
-
-                var modinfoData = zip.GetEntry(ModInfoLuaFileName);
-                var modmainData = zip.GetEntry(ModMainLuaFileName);
-
-                if (modinfoData is null)
-                {
-                    store.ModInfoLuaSHA1 = "0";
-                }
-                else
-                {
-                    store.ModInfoLuaSHA1 = Convert.ToHexString(SHA1.HashData(modinfoData.Open()));
-                    using var modinfofs = File.Open(modinfoFilePath, FileMode.Create);
-                    modinfoData.Open().CopyTo(modinfofs);
-                }
-
-                if (modmainData is null)
-                {
-                    store.ModMainLuaSHA1 = "0";
-                }
-                else
-                {
-                    store.ModMainLuaSHA1 = Convert.ToHexString(SHA1.HashData(modmainData.Open()));
-                    using var modmainfs = File.Open(modmainFilePath, FileMode.Create);
-                    modmainData.Open().CopyTo(modmainfs);
-                }
-            }
-            catch (Exception)
-            {
-                throw;
-            }
-            finally
-            {
-                if (unmanagedPtr != 0)
-                {
-                    unsafe
-                    {
-                        NativeMemory.Free((void*)unmanagedPtr);
-                    }
-                }
-            }
+            using ZipArchive zip = new(zipCacheStream, ZipArchiveMode.Read);
+            store.ModInfoLuaSHA1 = await ExtractLuaFileAsync(steamModInfo.WorkshopId, zip, ModInfoLuaFileName, modinfoFilePath, MaxModInfoFileSize, cancellationToken);
+            store.ModMainLuaSHA1 = await ExtractLuaFileAsync(steamModInfo.WorkshopId, zip, ModMainLuaFileName, modmainFilePath, MaxModMainFileSize, cancellationToken);
         }
 
-        EnsureLuaInfo(store);
-        File.WriteAllText(storeFilePath, JsonSerializer.Serialize(store, JsonOptions));
+        EnsureLuaInfo(store); // 解析失败时ModInfoLua为null, 照样保存store, 下次更新不会再重复解析
+        SaveToFile(store);
 
         return store;
     }
 
+    private bool IsLuaFileSizeValid(ulong workshopId, string fileName, long size, long maxSize)
+    {
+        if (size <= maxSize)
+            return true;
+        Logger?.Invoke($"文件超过大小上限, 已跳过 WorkshopId:{workshopId} {fileName} Size:{size}", null);
+        return false;
+    }
+
+    /// <summary>
+    /// 解压zip中的lua文件, 返回SHA1; 不存在或超过大小上限返回"0"
+    /// </summary>
+    private async Task<string> ExtractLuaFileAsync(ulong workshopId, ZipArchive zip, string fileName, string path, long maxSize, CancellationToken cancellationToken)
+    {
+        var entry = zip.GetEntry(fileName);
+        if (entry is null || !IsLuaFileSizeValid(workshopId, fileName, entry.Length, maxSize))
+        {
+            File.Delete(path); // 删除旧版本留下的文件
+            return "0";
+        }
+
+        using var sha1 = IncrementalHash.CreateHash(HashAlgorithmName.SHA1);
+        using (var entryStream = entry.Open())
+        using (var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read))
+        {
+            // entry.Length是zip头里声明的大小, 实际解压时同样要限制
+            await CopyWithLimitAsync(entryStream, fs, maxSize, sha1, cancellationToken);
+        }
+        return Convert.ToHexString(sha1.GetHashAndReset());
+    }
+
+    private static async Task CopyWithLimitAsync(Stream source, Stream destination, long maxSize, IncrementalHash? hash, CancellationToken cancellationToken)
+    {
+        var buffer = ArrayPool<byte>.Shared.Rent(81920);
+        try
+        {
+            long total = 0;
+            int len;
+            while ((len = await source.ReadAsync(buffer, cancellationToken)) > 0)
+            {
+                total += len;
+                if (total > maxSize)
+                    throw new InvalidDataException($"数据超过大小上限{maxSize}");
+                hash?.AppendData(buffer, 0, len);
+                await destination.WriteAsync(buffer.AsMemory(0, len), cancellationToken);
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
     public async IAsyncEnumerable<SteamModInfo> FastGetAllMods([EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        var firstTest = await DstSession.Steam.PublishedFileService.QueryFiles(
-            numperpage: 1000,
-            appid: 322330,
-            return_metadata: false,
-            cancellationToken: cancellationToken
-            );
-        uint pageItemsCount = (uint)firstTest.PublishedFileDetails!.Length;
-        int allPage = (int)MathF.Ceiling(firstTest.Total / (float)pageItemsCount);
-        HashSet<ulong> cache = new((int)firstTest.Total);
+        HashSet<ulong> cache = new();
+        await foreach (var details in QueryAllModsAsync(null, true, cancellationToken))
+        {
+            SteamModInfo info = new(details);
 
-        for (int page = 1; page <= allPage; page++)
+            if (info.IsValid is false)
+                continue;
+
+            if (cache.Add(info.WorkshopId))
+                yield return info;
+        }
+    }
+
+    /// <summary>
+    /// 同<see cref="FastGetAllMods"/>, cursor分页只能顺序获取
+    /// </summary>
+    public IAsyncEnumerable<SteamModInfo> FastParallelGetAllMods(CancellationToken cancellationToken = default) => FastGetAllMods(cancellationToken);
+
+    public async IAsyncEnumerable<(ulong WorkshopId, PublishedFileServiceLanguage Lanauage, DstModStore.MutiLanguage Data)> FastParallelGetAllMultiLanguageDescription([EnumeratorCancellation] CancellationToken cancellationToken = default)
+    {
+        foreach (var language in Enum.GetValues<PublishedFileServiceLanguage>())
+        {
+            await foreach (var item in GetAllMultiLanguageDescription(language, cancellationToken))
+            {
+                yield return (item.WorkshopId, language, item.Data);
+            }
+        }
+    }
+
+    private async IAsyncEnumerable<(ulong WorkshopId, DstModStore.MutiLanguage Data)> GetAllMultiLanguageDescription(PublishedFileServiceLanguage language, [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        await foreach (var details in QueryAllModsAsync(language, false, cancellationToken))
+        {
+            SteamModInfo info = new(details);
+
+            if (info.IsValid is false || details.Language != language)
+                continue;
+
+            yield return (info.WorkshopId, new DstModStore.MutiLanguage() { Name = info.Name, Description = info.Description });
+        }
+    }
+
+    /// <summary>
+    /// 用cursor遍历所有Mod<br/>
+    /// 不用页码分页: 排名变化时页码分页会漏/重复, 并且page有1000页的上限
+    /// </summary>
+    /// <param name="allDetails">是否返回预览图/标签/投票等完整信息</param>
+    private async IAsyncEnumerable<WorkshopFileDetails> QueryAllModsAsync(PublishedFileServiceLanguage? language, bool allDetails, [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        string cursor = "*";
+        while (true)
         {
             QueryFilesResponse? response = null;
             for (int i = 1; i <= 3; i++)
@@ -623,196 +688,36 @@ public class DstModsFileService : IDisposable
                 try
                 {
                     response = await DstSession.Steam.PublishedFileService.QueryFiles(
-                        page: (uint)page,
-                        numperpage: pageItemsCount,
-                        appid: 322330,
+                        cursor: cursor,
+                        numperpage: 1000,
+                        appid: DstSession.AppId,
                         return_metadata: true,
-                        return_previews: true,
-                        return_kv_tags: true,
-                        return_vote_data: true,
-                        return_tags: true,
+                        return_previews: allDetails ? true : null,
+                        return_kv_tags: allDetails ? true : null,
+                        return_vote_data: allDetails ? true : null,
+                        return_tags: allDetails ? true : null,
+                        language: language,
                         cancellationToken: cancellationToken
                         );
                     break;
                 }
-                catch (Exception)
+                catch (Exception) when (i < 3 && !cancellationToken.IsCancellationRequested)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    if (i == 3)
-                        throw;
+                    await Task.Delay(TimeSpan.FromSeconds(i), cancellationToken);
                 }
             }
 
-            foreach (var details in response!.PublishedFileDetails ?? [])
+            if (response!.PublishedFileDetails is not { Length: > 0 } items)
+                yield break;
+
+            foreach (var details in items)
             {
-                SteamModInfo info = new(details);
-
-                if (info.IsValid is false)
-                    continue;
-
-                if (cache.Contains(info.WorkshopId))
-                {
-                    continue;
-                }
-                else
-                {
-                    yield return info;
-                }
+                yield return details;
             }
-        }
-    }
 
-    public async IAsyncEnumerable<SteamModInfo> FastParallelGetAllMods([EnumeratorCancellation] CancellationToken cancellationToken = default)
-    {
-        var channel = Channel.CreateBounded<SteamModInfo>(new BoundedChannelOptions(1000)
-        {
-            FullMode = BoundedChannelFullMode.Wait,
-            SingleReader = true,
-            SingleWriter = true,
-        });
-
-        var firstTest = await DstSession.Steam.PublishedFileService.QueryFiles(
-            numperpage: 1000,
-            appid: 322330,
-            return_metadata: false,
-            cancellationToken: cancellationToken
-            );
-        uint pageItemsCount = (uint)firstTest.PublishedFileDetails!.Length;
-        int allPage = (int)MathF.Ceiling(firstTest.Total / (float)pageItemsCount);
-        HashSet<ulong> cache = new((int)firstTest.Total);
-
-        var parallelOptions = new ParallelOptions()
-        {
-            MaxDegreeOfParallelism = 4,
-            CancellationToken = cancellationToken,
-        };
-
-        _ = Start();
-
-        async Task Start()
-        {
-            try
-            {
-                await Parallel.ForEachAsync(Enumerable.Range(1, allPage), parallelOptions, async (page, cancellationToken) =>
-                {
-                    var response = await DstSession.Steam.PublishedFileService.QueryFiles(
-                        page: (uint)page,
-                        numperpage: pageItemsCount,
-                        appid: 322330,
-                        return_metadata: true,
-                        return_previews: true,
-                        return_kv_tags: true,
-                        return_vote_data: true,
-                        return_tags: true,
-                        cancellationToken: cancellationToken
-                        );
-
-                    foreach (var details in response.PublishedFileDetails ?? [])
-                    {
-                        SteamModInfo info = new(details);
-
-                        if (info.IsValid is false)
-                            continue;
-
-                        bool success = false;
-                        lock (cache)
-                        {
-                            if (cache.Contains(info.WorkshopId))
-                                continue;
-
-                            success = true;
-                            cache.Add(info.WorkshopId);
-                        }
-                        if (success)
-                        {
-                            await channel.Writer.WriteAsync(info, cancellationToken);
-                        }
-                    }
-                });
-                channel.Writer.Complete();
-            }
-            catch (Exception e)
-            {
-                channel.Writer.Complete(e);
-            }
-        }
-
-        await foreach (var item in channel.Reader.ReadAllAsync(cancellationToken))
-        {
-            yield return item;
-        }
-    }
-
-    public async IAsyncEnumerable<(ulong WorkshopId, PublishedFileServiceLanguage Lanauage, DstModStore.MutiLanguage Data)> FastParallelGetAllMultiLanguageDescription([EnumeratorCancellation] CancellationToken cancellationToken = default)
-    {
-        var channel = Channel.CreateBounded<(ulong WorkshopId, PublishedFileServiceLanguage Lanauage, DstModStore.MutiLanguage Data)>(new BoundedChannelOptions(1000)
-        {
-            FullMode = BoundedChannelFullMode.Wait,
-            SingleReader = true,
-            SingleWriter = true,
-        });
-
-        var firstTest = await DstSession.Steam.PublishedFileService.QueryFiles(
-            numperpage: 1000,
-            appid: 322330,
-            return_metadata: false,
-            cancellationToken: cancellationToken
-            );
-        uint pageItemsCount = (uint)firstTest.PublishedFileDetails!.Length;
-        int allPage = (int)MathF.Ceiling(firstTest.Total / (float)pageItemsCount);
-
-        var parallelOptions = new ParallelOptions()
-        {
-            MaxDegreeOfParallelism = 4,
-            CancellationToken = cancellationToken,
-        };
-
-        _ = Start().ConfigureAwait(false);
-
-        async Task Start()
-        {
-            try
-            {
-                await Parallel.ForEachAsync(Enum.GetValues<PublishedFileServiceLanguage>(), parallelOptions, async (language, cancellationToken) =>
-                {
-                    await Parallel.ForEachAsync(Enumerable.Range(1, allPage), parallelOptions, async (page, cancellationToken) =>
-                    {
-                        var response = await DstSession.Steam.PublishedFileService.QueryFiles(
-                            page: (uint)page,
-                            numperpage: pageItemsCount,
-                            appid: DstSession.AppId,
-                            return_metadata: true,
-                            cancellationToken: cancellationToken,
-                            language: language
-                            );
-                        foreach (var details in response.PublishedFileDetails ?? [])
-                        {
-                            SteamModInfo info = new(details);
-
-                            if (info.IsValid is false)
-                                continue;
-
-                            if (details.Language != language)
-                                continue;
-
-                            var data = new DstModStore.MutiLanguage();
-                            data.Name = info.Name;
-                            data.Description = info.Description;
-                            await channel.Writer.WriteAsync((info.WorkshopId, details.Language, data), cancellationToken);
-                        }
-                    });
-                });
-                channel.Writer.Complete();
-            }
-            catch (Exception e)
-            {
-                channel.Writer.Complete(e);
-            }
-        }
-
-        await foreach (var item in channel.Reader.ReadAllAsync(cancellationToken))
-        {
-            yield return item;
+            if (string.IsNullOrEmpty(response.NextCursor) || response.NextCursor == cursor)
+                yield break;
+            cursor = response.NextCursor;
         }
     }
 
@@ -822,6 +727,21 @@ public class DstModsFileService : IDisposable
     }
 
     public DstModStore? GetOrVerifyStore(ulong workshopId, DateTimeOffset? verifyUpdateTime = null)
+    {
+        try
+        {
+            return GetOrVerifyStoreCore(workshopId, verifyUpdateTime);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null; // 文件不存在或正在被写入
+        }
+    }
+
+    // 只读并且允许其他人同时读写/替换, Web和后台可能同时读取同一个Mod
+    private static FileStream OpenReadShared(string path) => new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+
+    private DstModStore? GetOrVerifyStoreCore(ulong workshopId, DateTimeOffset? verifyUpdateTime)
     {
         var modsPath = Path.Combine(ModsRoot, workshopId.ToString());
         var storeFilePath = Path.Combine(modsPath, StoreFileName);
@@ -835,12 +755,12 @@ public class DstModsFileService : IDisposable
         }
 
         DstModStore? store;
-        using FileStream metadataFile = File.Open(storeFilePath, FileMode.Open);
         try
         {
+            using FileStream metadataFile = OpenReadShared(storeFilePath);
             store = JsonSerializer.Deserialize<DstModStore>(metadataFile, _dstModStoreJsonOptions)!;
         }
-        catch (Exception ex)
+        catch (Exception)
         {
             return null;
         }
@@ -866,13 +786,13 @@ public class DstModsFileService : IDisposable
 
             if (store.ModInfoLuaSHA1 != "0")
             {
-                using FileStream modinfoTempFile = File.OpenRead(modinfoFilePath);
+                using FileStream modinfoTempFile = OpenReadShared(modinfoFilePath);
                 if (!VerifySHA1(modinfoTempFile, store.ModInfoLuaSHA1))
                     return null; // modinfo.lua损坏
             }
             if (store.ModMainLuaSHA1 != "0")
             {
-                using FileStream modmainTempFile = File.OpenRead(modmainFilePath);
+                using FileStream modmainTempFile = OpenReadShared(modmainFilePath);
                 if (!VerifySHA1(modmainTempFile, store.ModMainLuaSHA1))
                     return null; // modmain.lua损坏
             }
@@ -890,7 +810,7 @@ public class DstModsFileService : IDisposable
                 return null;
 
             {
-                using FileStream manifestFile = File.OpenRead(manifestFilePath);
+                using FileStream manifestFile = OpenReadShared(manifestFilePath);
                 if (!VerifySHA1(manifestFile, store.ManifestSHA1))
                     return null; //manifest损坏
             }
@@ -916,7 +836,7 @@ public class DstModsFileService : IDisposable
                 if (!VerifySHA1(modinfoFileData.FileHash, store.ModInfoLuaSHA1))
                     return null; // manifest modinfo.lua的SHA1不一致
 
-                using FileStream modinfoFile = File.OpenRead(modinfoFilePath);
+                using FileStream modinfoFile = OpenReadShared(modinfoFilePath);
                 if (!VerifySHA1(modinfoFile, store.ModInfoLuaSHA1))
                     return null; // modinfo.lua损坏
             }
@@ -925,7 +845,7 @@ public class DstModsFileService : IDisposable
                 if (!VerifySHA1(modmainFileData.FileHash, store.ModMainLuaSHA1))
                     return null; // manifest modmain.lua的SHA1不一致
 
-                using FileStream modmainFile = File.OpenRead(modmainFilePath);
+                using FileStream modmainFile = OpenReadShared(modmainFilePath);
                 if (!VerifySHA1(modmainFile, store.ModMainLuaSHA1))
                     return null; // modmain.lua损坏
             }
@@ -983,61 +903,66 @@ public class DstModsFileService : IDisposable
 
     public async Task<DstModStore?> GetOrDownloadAsync(ulong workshopId, CancellationToken cancellationToken = default)
     {
-        var cache = _cache.GetOrAdd(workshopId, v => new InternalCache()
-        {
-            UpdateDateTime = DateTimeOffset.MinValue,
-            Store = null,
-        });
+        if (TryGetFreshCache(workshopId, out var cachedStore))
+            return cachedStore;
+        if (_notFoundCache.TryGetValue(workshopId, out var notFoundTime) && DateTimeOffset.Now - notFoundTime < NotFoundCacheExpiration)
+            return null;
 
+        var modLock = GetModLock(workshopId);
+        await modLock.WaitAsync(cancellationToken);
         try
         {
-            await cache.Lock.WaitAsync(cancellationToken);
+            if (TryGetFreshCache(workshopId, out cachedStore)) // 等锁期间可能已被其他请求更新
+                return cachedStore;
 
-            WorkshopStorageFileDetails liteInfo;
-
-            if (DateTimeOffset.Now - cache.UpdateDateTime < CacheExpiration && cache.Store != null)
+            //在线获取
+            var liteInfo = await DstSession.GetModInfoLiteAsync(workshopId, cancellationToken);
+            if (liteInfo.Result != 1)
             {
-                return cache.Store;
-            }
-            else
-            {
-                //在线获取
-                liteInfo = await FastGetModInfoLiteAsync(workshopId);
-                if (liteInfo.Result != 1)
-                {
-                    //如果获取失败, 则使用本地缓存
-                    var localStore = GetOrVerifyStore(workshopId);
-                    cache.Store = localStore;
-                    cache.UpdateDateTime = DateTimeOffset.Now;
-                    return localStore;
-                }
+                //如果获取失败, 则使用本地缓存
+                var localStore = GetOrVerifyStore(workshopId);
+                return localStore is null ? AddNotFound(workshopId) : UpdateCache(localStore);
             }
 
             var store = GetOrVerifyStore(workshopId, liteInfo.TimeUpdated);
-
             if (store is { })
-            {
-                //if (await EnsureSteamInfoUpdateAsync(store, liteInfo)) // 更新Steam信息
-                //{
-                //    SaveToFile(store);
-                //}
+                return UpdateCache(store);
 
-                cache.Store = store;
-                cache.UpdateDateTime = DateTimeOffset.Now;
-                return store;
-            }
+            var tempInfo = await DstSession.GetModInfoAsync(workshopId, cancellationToken).ConfigureAwait(false);
+            if (tempInfo.IsValid is false)
+                return AddNotFound(workshopId);
 
-            var tempInfo = await DstSession.GetModInfoAsync(workshopId).ConfigureAwait(false);
             var result = await DownloadAsync(tempInfo, cancellationToken).ConfigureAwait(false);
-
-            cache.UpdateDateTime = DateTimeOffset.Now;
-            cache.Store = result;
-            return result;
+            return UpdateCache(result);
         }
         finally
         {
-            cache.Lock.Release();
+            modLock.Release();
         }
+    }
+
+    private bool TryGetFreshCache(ulong workshopId, out DstModStore? store)
+    {
+        store = null;
+        if (!_cache.TryGetValue(workshopId, out var cache) || cache.Store is null || DateTimeOffset.Now - cache.UpdateDateTime >= CacheExpiration)
+            return false;
+        store = cache.Store;
+        return true;
+    }
+
+    private DstModStore UpdateCache(DstModStore store)
+    {
+        _cache[store.WorkshopId] = new InternalCache() { Store = store, UpdateDateTime = DateTimeOffset.Now };
+        _notFoundCache.TryRemove(store.WorkshopId, out _);
+        return store;
+    }
+
+    private DstModStore? AddNotFound(ulong workshopId)
+    {
+        if (_notFoundCache.Count >= 100_000) // 简单限制大小
+            _notFoundCache.Clear();
+        _notFoundCache[workshopId] = DateTimeOffset.Now;
+        return null;
     }
 
     public void EnsureCache()
@@ -1059,58 +984,64 @@ public class DstModsFileService : IDisposable
 
         HashSet<string> tagsCache = new();
 
-        foreach (var dir in Directory.EnumerateDirectories(ModsRoot))
+        try
         {
-            if (!ulong.TryParse(Path.GetFileName(dir), out var id))
-                continue;
-
-            var info = GetOrVerifyStore(id, null);
-
-            if (info == null)
-                continue;
-
-            // tags string intern
-            foreach (ref var item in (info.SteamModInfo?.details.Tags ?? []).AsSpan())
+            foreach (var dir in Directory.EnumerateDirectories(ModsRoot))
             {
-                if (tagsCache.TryGetValue(item.Tag, out var tag))
+                if (!ulong.TryParse(Path.GetFileName(dir), out var id))
+                    continue;
+
+                var info = GetOrVerifyStore(id, null);
+
+                if (info == null)
+                    continue;
+
+                // tags string intern
+                foreach (ref var item in (info.SteamModInfo?.details.Tags ?? []).AsSpan())
                 {
-                    item.Tag = tag;
-                }
-                else
-                {
-                    tagsCache.Add(item.Tag);
-                }
-                if (item.DisplayName is { })
-                {
-                    if (tagsCache.TryGetValue(item.DisplayName, out var displayName))
+                    if (tagsCache.TryGetValue(item.Tag, out var tag))
                     {
-                        item.DisplayName = displayName;
+                        item.Tag = tag;
                     }
                     else
                     {
-                        tagsCache.Add(item.DisplayName);
+                        tagsCache.Add(item.Tag);
+                    }
+                    if (item.DisplayName is { })
+                    {
+                        if (tagsCache.TryGetValue(item.DisplayName, out var displayName))
+                        {
+                            item.DisplayName = displayName;
+                        }
+                        else
+                        {
+                            tagsCache.Add(item.DisplayName);
+                        }
                     }
                 }
-            }
-            foreach (ref var tag in (info.SteamModInfo?.Tags ?? []).AsSpan())
-            {
-                if (tagsCache.TryGetValue(tag, out var value))
+                foreach (ref var tag in (info.SteamModInfo?.Tags ?? []).AsSpan())
                 {
-                    tag = value;
+                    if (tagsCache.TryGetValue(tag, out var value))
+                    {
+                        tag = value;
+                    }
+                    else
+                    {
+                        tagsCache.Add(tag);
+                    }
                 }
-                else
-                {
-                    tagsCache.Add(tag);
-                }
-            }
 
-            yield return info;
+                yield return info;
+            }
         }
-        LuaObjectJsonConverter.StringCache.Clear();
-        LuaObjectJsonConverter.NumberCache.Clear();
-        LuaObjectJsonConverter.StringCacheMaxCount = oldStringCacheMaxCount;
-        LuaObjectJsonConverter.StringCacheMaxCharsLength = oldStringCacheMaxCharsLength;
-        LuaObjectJsonConverter.NumberCacheMaxCount = oldNumberCacheMaxCount;
+        finally // 枚举提前结束或异常时也要恢复静态设置
+        {
+            LuaObjectJsonConverter.StringCache.Clear();
+            LuaObjectJsonConverter.NumberCache.Clear();
+            LuaObjectJsonConverter.StringCacheMaxCount = oldStringCacheMaxCount;
+            LuaObjectJsonConverter.StringCacheMaxCharsLength = oldStringCacheMaxCharsLength;
+            LuaObjectJsonConverter.NumberCacheMaxCount = oldNumberCacheMaxCount;
+        }
     }
 
     public bool EnsureLuaInfo(DstModStore store)
@@ -1118,28 +1049,17 @@ public class DstModsFileService : IDisposable
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(store.SteamModInfo);
 
-        var path = Path.Combine(ModsRoot, store.SteamModInfo.WorkshopId.ToString(), ModInfoLuaFileName);
-        if (!File.Exists(path))
+        if (store.ModInfoLuaSHA1 is "0")
             return false;
 
-        var len = new FileInfo(path).Length;
-        var fileContentChars = ArrayPool<char>.Shared.Rent((int)len);
-        var fileEndPosition = 0;
-        ModInfoLua? info;
-        try
-        {
-            using var sr = new StreamReader(path, System.Text.Encoding.UTF8);
-            while (!sr.EndOfStream)
-            {
-                fileEndPosition += sr.Read(fileContentChars.AsSpan()[fileEndPosition..]);
-            }
-            info = GetLuaInfo(fileContentChars.AsMemory(0, fileEndPosition), store.SteamModInfo.WorkshopId);
-        }
-        finally
-        {
-            ArrayPool<char>.Shared.Return(fileContentChars);
-        }
+        var file = new FileInfo(Path.Combine(ModsRoot, store.SteamModInfo.WorkshopId.ToString(), ModInfoLuaFileName));
+        if (!file.Exists)
+            return false;
+        if (!IsLuaFileSizeValid(store.SteamModInfo.WorkshopId, file.Name, file.Length, MaxModInfoFileSize))
+            return false;
 
+        var code = File.ReadAllText(file.FullName, System.Text.Encoding.UTF8);
+        var info = GetLuaInfo(code.AsMemory(), store.SteamModInfo.WorkshopId);
         if (info is null)
             return false;
 
@@ -1147,99 +1067,73 @@ public class DstModsFileService : IDisposable
         return true;
     }
 
+    /// <summary>
+    /// 在沙箱中执行modinfo.lua并读取信息, 失败(语法错误/超出执行限制等)返回null<br/>
+    /// 线程安全, 每次调用使用独立的Script
+    /// </summary>
     public ModInfoLua? GetLuaInfo(ReadOnlyMemory<char> luaCode, ulong id)
     {
         if (luaCode.Length == 0)
             return null;
 
-        var table = new Table(_lua);
-        foreach (var k in _lua.Globals.Keys)
-        {
-            table[k] = _lua.Globals[k];
-        }
-        table["folder_name"] = $"workshop-{id}";
-
-        DynValue r;
         try
         {
-            r = _lua.DoStringAndRemoveSource(luaCode, table);
-            _lua.ClearByteCode();
-        }
-        catch (Exception e)
-        {
-            try
+            var env = LuaSandbox.Execute(luaCode, globals => globals["folder_name"] = $"workshop-{id}");
+
+            var description = env["description"];
+            var configuration_options = env["configuration_options"] as Table;
+
+            return new ModInfoLua()
             {
-                _lua = CreateScript();
-                table = new Table(_lua);
-                foreach (var k in _lua.Globals.Keys)
-                {
-                    table[k] = _lua.Globals[k];
-                }
-                table["folder_name"] = $"workshop-{id}";
-
-                r = _lua.DoString(luaCode, table);
-            }
-            catch
-            {
-                return null;
-            }
-        }
-
-        table.Remove("folder_name");
-        foreach (var key in _lua.Globals.Keys)
-        {
-            table.Remove(key);
-        }
-
-        var author = table["author"];
-        var name = table["name"];
-        var description = table["description"];
-        var version = table["version"]!;
-        var api_version = table["api_version"];
-        var api_version_dst = table["api_version_dst"];
-        var configuration_options = table["configuration_options"] as Table;
-
-        try
-        {
-            DstConfigurationOption[]? options = null;
-            if (configuration_options != null)
-            {
-                options = ParseOptions(configuration_options);
-            }
-
-            ModInfoLua modInfo = new()
-            {
-                Author = (string)author,
-                Name = (string)LuaConverter.CachePrimitive(name),
+                Author = ToLuaString(env["author"])!, // modinfo可能没有author/name
+                Name = ToLuaString(env["name"])!,
                 Description = description switch
                 {
                     string str => str,
                     Table _table => "",
                     _ => description?.ToString()
                 },
-                Version = version?.ToString(),
-                ApiVersion = (int?)(double?)api_version,
-                ApiVersionDst = (int?)(double?)api_version_dst,
-                ConfigurationOptions = options,
+                Version = env["version"]?.ToString(),
+                ApiVersion = ToInt(env["api_version"]),
+                ApiVersionDst = ToInt(env["api_version_dst"]),
+                ConfigurationOptions = configuration_options is null ? null : ParseOptions(configuration_options),
             };
-
-            return modInfo;
         }
         catch (Exception e)
         {
+            Logger?.Invoke($"解析modinfo.lua失败 WorkshopId:{id}", e);
             return null;
         }
 
+        static string? ToLuaString(object? value) => value switch
+        {
+            string str => str,
+            double number => number.ToString(),
+            _ => null,
+        };
+
+        static int? ToInt(object? value) => value switch
+        {
+            double number when double.IsFinite(number) => (int)number,
+            string str when int.TryParse(str, out var number) => number,
+            _ => null,
+        };
     }
 
     public DstConfigurationOption[] ParseOptions(Table table)
     {
+        // 共享的options表可以被大量引用, 限制总数量防止结果膨胀
+        int budget = 50_000;
+
         List<DstConfigurationOption> config_options = new(table.Length);
         foreach (var obj in table.Values)
         {
             var table_item = obj.Table;
             if (table_item is null)
                 continue;
+
+            if (--budget < 0)
+                throw new InvalidDataException("configuration_options数量过多");
 
             DstConfigurationOption item = new();
 
@@ -1264,6 +1158,9 @@ public class DstModsFileService : IDisposable
 
                     if (table_option.Table is null)
                         continue;
+
+                    if (--budget < 0)
+                        throw new InvalidDataException("configuration_options数量过多");
 
                     DstConfigurationOptionItem option = new();
                     option.Description = ToString(table_option.Table!["description"])!;
@@ -1298,9 +1195,34 @@ public class DstModsFileService : IDisposable
     {
         ArgumentNullException.ThrowIfNull(store);
 
-        var modsPath = Path.Combine(ModsRoot, store.SteamModInfo!.WorkshopId.ToString(), StoreFileName);
-        using FileStream fs = new(modsPath, FileMode.Create);
-        JsonSerializer.Serialize(fs, store, JsonOptions);
+        var path = Path.Combine(ModsRoot, store.SteamModInfo!.WorkshopId.ToString(), StoreFileName);
+        // 先写临时文件再替换, 写入中途崩溃不会留下截断的json
+        var tempPath = $"{path}.{Guid.NewGuid():N}.tmp";
+        try
+        {
+            using (FileStream fs = new(tempPath, FileMode.CreateNew))
+            {
+                JsonSerializer.Serialize(fs, store, JsonOptions);
+                fs.Flush(flushToDisk: true);
+            }
+            for (int i = 1; ; i++)
+            {
+                try
+                {
+                    File.Move(tempPath, path, overwrite: true);
+                    break;
+                }
+                catch (Exception ex) when (i < 5 && ex is IOException or UnauthorizedAccessException)
+                {
+                    Thread.Sleep(20 * i); // Windows上目标文件正被读取时无法替换, 稍后重试
+                }
+            }
+        }
+        catch
+        {
+            File.Delete(tempPath);
+            throw;
+        }
     }
 
     public async Task<bool> IncludeManifest(DstModStore store)
@@ -1308,22 +1230,15 @@ public class DstModsFileService : IDisposable
         if (store.SteamModInfo is null)
             return false;
 
-        var modsPath = Path.Combine(ModsRoot, store.SteamModInfo.WorkshopId.ToString());
-        var storeFilePath = Path.Combine(modsPath, StoreFileName);
-        var manifestFilePath = Path.Combine(modsPath, ManifestFileName);
-
         if (store.ManifestSHA1 is null)
             return false;
 
-        FileStream manifestFile = File.OpenRead(manifestFilePath);
-        if ((await SHA1.HashDataAsync(manifestFile)).SequenceEqual(Convert.FromHexString(store.ManifestSHA1)) is false)
+        var manifestFilePath = Path.Combine(ModsRoot, store.SteamModInfo.WorkshopId.ToString(), ManifestFileName);
+        var bytes = await File.ReadAllBytesAsync(manifestFilePath);
+        if (SHA1.HashData(bytes).AsSpan().SequenceEqual(Convert.FromHexString(store.ManifestSHA1)) is false)
             return false; //manifest损坏
 
-        manifestFile.Position = 0;
-        using UnmanagedArray<byte> unmanagedArray = new((int)manifestFile.Length);
-        await manifestFile.CopyToAsync(new MemoryStream(unmanagedArray.Array));
-
-        var manifest = DepotManifest.Deserialize(unmanagedArray.Array);
+        var manifest = DepotManifest.Deserialize(bytes);
 
         if (manifest.FilenamesEncrypted)
             return false;
@@ -1335,14 +1250,12 @@ public class DstModsFileService : IDisposable
     public void Dispose()
     {
         _cache.Clear();
-        _lua.ClearByteCode();
         DstSession.Dispose();
     }
 
     private class InternalCache
     {
         public DstModStore? Store { get; set; }
-        public SemaphoreSlim Lock { get; } = new(1);
         public DateTimeOffset UpdateDateTime { get; set; }
     }
 

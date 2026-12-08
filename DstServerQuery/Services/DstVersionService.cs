@@ -83,10 +83,11 @@ public class DstVersionService : IDisposable
             {
                 tempServers = tempServers.Concat(await _currentDst.Steam.GetCdnServersAsync(cellId, cancellationToken: timeoutToken).ConfigureAwait(false));
             }
-            catch
+            catch (Exception e)
             {
                 if (cancellationToken.IsCancellationRequested)
                     throw;
+                _logger?.LogWarning(e, "获取CDN服务器失败 CellId:{CellId}", cellId);
             }
         }
 
@@ -203,8 +204,8 @@ public class DstVersionService : IDisposable
     {
         if (CancellationTokenSource.IsCancellationRequested) return;
         GC.SuppressFinalize(this);
-        CancellationTokenSource.Cancel();
-        CurrentCancellationTokenSource?.Cancel();
+        CancellationTokenSource.Cancel(); // CurrentCancellationTokenSource是链接到它的, 会一起取消
         _currentDst?.Dispose();
+        CancellationTokenSource.Dispose();
     }
 }

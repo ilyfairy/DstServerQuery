@@ -7,14 +7,21 @@
 
 ## 构建
 
-运行`publish-win.bat`发布项目  
-然后打开`Ilyfairy.DstServerQuery.Web.exe`
-接下载访问`http://127.0.0.1:3000/api/list`
+需要安装 [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0)  
+
+项目依赖git子模块, 克隆后需要先拉取子模块:
+```
+git submodule update --init --recursive
+```
+
+运行`publish-win.bat`(Linux用`publish-linux.bat`)发布项目到`publish`目录  
+然后打开`publish/DstServerQuery.Web.exe`  
+接下来访问`http://127.0.0.1:3000/api/list` (监听地址通过配置文件中的`Urls`设置)
 
 
 ## 配置
 
-配置文件是[appsettings.json](Ilyfairy.DstServerQuery.Web/appsettings.json)
+配置文件是[appsettings.json](DstServerQuery.Web/appsettings.json)
 
 ### 数据库
 
@@ -38,7 +45,6 @@ https://dstserverlist.top/api
 
 ## 引用
 - Klei 官方服务器 API
-- [NeoLua](https://github.com/neolithos/neolua)
 - [MoonSharp](https://github.com/moonsharp-devs/moonsharp/)
 - [Serilog](https://github.com/serilog/serilog)
 - [Spectre.Console](https://github.com/spectreconsole/spectre.console)

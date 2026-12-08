@@ -50,7 +50,8 @@ public abstract class DstDbContext(DbContextOptions options) : DbContext(options
                     modelBuilder
                         .Entity(entityType.Name)
                         .Property(property.Name)
-                        .HasConversion(new DateTimeOffsetToBinaryConverter());
+                        // 先转成UTC再存: DateTimeOffsetToBinaryConverter按本地时钟的Ticks编码, 偏移不同的时间(例如前端传的UTC参数)比较会错开几个小时
+                        .HasConversion(new DateTimeOffsetUtcConverter().ComposeWith(new DateTimeOffsetToBinaryConverter()));
                 }
             }
         }

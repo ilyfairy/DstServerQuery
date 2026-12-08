@@ -49,8 +49,29 @@ public static class LuaConverter
         //}
     }
 
+    /// <summary>
+    /// 表的最大嵌套深度
+    /// </summary>
+    public const int MaxDepth = 32;
+    /// <summary>
+    /// 单次转换最多转换的值数量, 防止共享子表被重复展开导致指数膨胀
+    /// </summary>
+    public const int MaxNodes = 10000;
+
+    /// <summary>
+    /// 转换为CLR对象, 超过深度/数量上限的部分和循环引用的表转换为null
+    /// </summary>
     public static object? ToClrObject(object luaValue)
     {
+        int budget = MaxNodes;
+        return ToClrObject(luaValue, new HashSet<Table>(ReferenceEqualityComparer.Instance), ref budget);
+    }
+
+    private static object? ToClrObject(object luaValue, HashSet<Table> path, ref int budget)
+    {
+        if (--budget < 0)
+            return null;
+
         if(luaValue is DynValue dyn)
         {
             luaValue = dyn.ToObject();
@@ -58,48 +79,15 @@ public static class LuaConverter
 
         if(luaValue is Table table)
         {
-            bool isArray = true;
-            int minValue = 1;
-            int maxValue = table.Length;
-            foreach (var item in table.Keys)
+            if (path.Count >= MaxDepth || !path.Add(table)) // 太深或循环引用
+                return null;
+            try
             {
-                if(item.IsNumber)
-                {
-                    minValue = int.Min((int)item.Number, minValue);
-                    maxValue = int.Max((int)item.Number, maxValue);
-                    break;
-                }
-                else
-                {
-                    isArray = false;
-                    break;
-                }
+                return TableToClrObject(table, path, ref budget);
             }
-            if(minValue != 1 || maxValue != table.Length)
+            finally
             {
-                isArray = false;
-            }
-
-            if(isArray)
-            {
-                var list = new List<object?>();
-                for (int i = minValue; i <= maxValue; i++)
-                {
-                    list.Add(ToClrObject(table.Get(i)));
-                }
-                return list.ToArray();
-            }
-            else
-            {
-                var dict = new Dictionary<string, object?>();
-                foreach (var item in table.Pairs)
-                {
-                    if (!item.Key.IsString)
-                        continue;
-
-                    dict.Add(item.Key.String, ToClrObject(item.Value));
-                }
-                return dict;
+                path.Remove(table);
             }
         }
 
@@ -110,6 +98,55 @@ public static class LuaConverter
         }
 
          return null;
+    }
+
+    private static object TableToClrObject(Table table, HashSet<Table> path, ref int budget)
+    {
+        bool isArray = true;
+        int minValue = 1;
+        int maxValue = table.Length;
+        foreach (var item in table.Keys)
+        {
+            if(item.IsNumber)
+            {
+                minValue = int.Min((int)item.Number, minValue);
+                maxValue = int.Max((int)item.Number, maxValue);
+                break;
+            }
+            else
+            {
+                isArray = false;
+                break;
+            }
+        }
+        if(minValue != 1 || maxValue != table.Length)
+        {
+            isArray = false;
+        }
+
+        if(isArray)
+        {
+            var list = new List<object?>();
+            for (int i = minValue; i <= maxValue && budget > 0; i++)
+            {
+                list.Add(ToClrObject(table.Get(i), path, ref budget));
+            }
+            return list.ToArray();
+        }
+        else
+        {
+            var dict = new Dictionary<string, object?>();
+            foreach (var item in table.Pairs)
+            {
+                if (budget <= 0)
+                    break;
+                if (!item.Key.IsString)
+                    continue;
+
+                dict.Add(item.Key.String, ToClrObject(item.Value, path, ref budget));
+            }
+            return dict;
+        }
     }
 
     public static object CachePrimitive(object value)

@@ -176,6 +176,8 @@ builder.Services.AddSingleton<LobbyServerManager>();
 builder.Services.AddSingleton<DstVersionService>(v => new DstVersionService(v.GetRequiredService<ILogger<DstVersionService>>()));
 builder.Services.AddSingleton<GeoIPService>();
 builder.Services.AddSingleton<LobbyDownloader>();
+// AppHostedService 负责数据库迁移和启动大厅服务, 必须最先注册: 宿主按注册顺序依次启动 (停止时逆序), 后面的服务启动时数据库已就绪
+builder.Services.AddHostedService<AppHostedService>();
 builder.Services.AddHostedService<DstHistoryService>();
 builder.Services.AddHistoryCleanupService(builder.Configuration.GetSection("DstConfig").Get<DstWebConfig>()!.HistoryExpiration);
 
@@ -227,11 +229,11 @@ builder.Services.AddCors(options =>
         {
             //string[] origins = builder.Configuration.GetSection("CORS:Origins").Get<string[]>() ?? Array.Empty<string>();
 
+            // 前端不带凭据请求, 不需要AllowCredentials; 允许任意来源但不允许携带Cookie等凭据
             policyBuilder
-                .AllowCredentials()
+                .AllowAnyOrigin()
                 .AllowAnyHeader()
-                .AllowAnyMethod()
-                .SetIsOriginAllowed(_ => true);
+                .AllowAnyMethod();
         });
 });
 
@@ -241,7 +243,7 @@ builder.Services.AddApiVersioning(options =>
     options.DefaultApiVersion = new Asp.Versioning.ApiVersion(1, 0); // 默认api版本
     options.AssumeDefaultVersionWhenUnspecified = true; // 没有指定版本时, 使用默认版本
     options.ReportApiVersions = true;
-}).AddApiExplorer(options =>
+}).AddMvc().AddApiExplorer(options =>
 {
     options.SubstituteApiVersionInUrl = true;
     options.GroupNameFormat = "'v'V"; // v{版本}
@@ -251,11 +253,27 @@ builder.Services.AddTransient<IConfigureOptions<SwaggerGenOptions>, ConfigureSwa
 
 // 添加控制器
 builder.Services.AddControllers()
+    .ConfigureApiBehaviorOptions(options =>
+    {
+        // V2接口的参数错误统一返回 {Code, Error}, 和其它错误响应一致; V1保持原样
+        var defaultFactory = options.InvalidModelStateResponseFactory;
+        options.InvalidModelStateResponseFactory = context =>
+        {
+            if (context.HttpContext.Features.Get<Asp.Versioning.IApiVersioningFeature>()?.RequestedApiVersion?.MajorVersion != 2)
+                return defaultFactory(context);
+
+            var errors = context.ModelState
+                .Where(v => v.Value?.Errors.Count > 0)
+                .Select(v => $"{v.Key}: {string.Join(" ", v.Value!.Errors.Select(e => e.ErrorMessage))}");
+            return DstServerQuery.Web.Models.Http.ResponseBase.BadRequest(string.Join("; ", errors));
+        };
+    })
     .AddJsonOptions(opt =>
 {
     // 默认Json序列化选项
-    opt.JsonSerializerOptions.TypeInfoResolverChain.Add(DstRawJsonContext.Default);
-    opt.JsonSerializerOptions.TypeInfoResolverChain.Add(DstLobbyInfoJsonContext.Default);
+    // 源生成的context需要放在反射解析器之前才会生效
+    opt.JsonSerializerOptions.TypeInfoResolverChain.Insert(0, DstRawJsonContext.Default);
+    opt.JsonSerializerOptions.TypeInfoResolverChain.Insert(1, DstLobbyInfoJsonContext.Default);
 
     opt.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter());
     opt.JsonSerializerOptions.ReferenceHandler = ReferenceHandler.IgnoreCycles;
@@ -269,7 +287,7 @@ builder.Services.AddSwaggerGen(options =>
 {
     if (builder.Configuration["ApiDocumentBaseUrl"] is { } apiDocumentBaseUrl && !string.IsNullOrWhiteSpace(apiDocumentBaseUrl))
     {
-        options.AddServer(new Microsoft.OpenApi.Models.OpenApiServer() { Url = apiDocumentBaseUrl });
+        options.AddServer(new Microsoft.OpenApi.OpenApiServer() { Url = apiDocumentBaseUrl });
     }
     var currentXmlFilePath = Path.Combine(AppContext.BaseDirectory, $"{Assembly.GetExecutingAssembly().GetName().Name}.xml");
     if (File.Exists(currentXmlFilePath))
@@ -284,9 +302,9 @@ builder.Services.AddSwaggerGen(options =>
 });
 
 builder.Services.AddSingleton<CommandService>();
-builder.Services.AddHostedService<AppHostedService>();
 
-CultureInfo.CurrentCulture = new CultureInfo("zh-CN");
+// 所有线程默认使用中文区域 (日志里的数字/日期格式等); 只设置CurrentCulture只对主线程生效
+CultureInfo.DefaultThreadCurrentCulture = new CultureInfo("zh-CN");
 
 
 var app = builder.Build();
@@ -314,6 +332,7 @@ app.Use(async (v, next) =>
 app.UseTrafficLimiter(async (context, v2, next) =>
 {
     Log.Warning("流量速率限制  IP:{IP}  Path:{Path}", v2.IP, context.Request.Path);
+    context.Response.ContentType = "application/json";
     await context.Response.WriteAsync("""{"Code":429,"Error":"Too Many Requests"}""");
 });
 
@@ -355,3 +374,5 @@ else
 {
     app.Run();
 }
+
+Log.CloseAndFlush(); // 放在最后, 所有服务停止时的日志都能写出

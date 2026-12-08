@@ -10,7 +10,13 @@ namespace DstServerQuery.Web.Helpers.ServerQueryer;
 
 public class LobbyServerQueryerV1
 {
-    //private static JsonSerializerOptions()
+    private static readonly JsonSerializerOptions DefaultJsonOptions = new()
+    {
+        Converters = { new JsonStringEnumConverter() },
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping, // 中文不转义
+    };
+
+    private readonly long? latestVersion;
 
     public ICollection<LobbyServerDetailed> LobbyDetailDatas { get; private set; }
     public List<LobbyServerDetailed> Result { get; private set; }
@@ -33,8 +39,9 @@ public class LobbyServerQueryerV1
 
     public HashSet<string>? PropertiesRemove { get; set; }
 
-    public LobbyServerQueryerV1(ICollection<LobbyServerDetailed> lobbyDetailDatas, IEnumerable<KeyValuePair<string, string>> queryKey, DateTimeOffset lastUpdate)
+    public LobbyServerQueryerV1(ICollection<LobbyServerDetailed> lobbyDetailDatas, IEnumerable<KeyValuePair<string, string>> queryKey, DateTimeOffset lastUpdate, long? latestVersion = null)
     {
+        this.latestVersion = latestVersion;
         LastUpdate = lastUpdate;
         LobbyDetailDatas = lobbyDetailDatas;
         Result = LobbyDetailDatas.ToList();
@@ -129,10 +136,7 @@ public class LobbyServerQueryerV1
             JsonArray array = new();
             foreach (var item in list)
             {
-                var obj = JsonSerializer.SerializeToNode(item, new JsonSerializerOptions()
-                {
-                    Converters = { new JsonStringEnumConverter() }
-                })?.AsObject();
+                var obj = JsonSerializer.SerializeToNode(item, jsonSerializerOptions ?? DefaultJsonOptions)?.AsObject();
                 if (obj is null) continue;
                 foreach (var property in PropertiesRemove)
                 {
@@ -239,14 +243,10 @@ public class LobbyServerQueryerV1
     /// </summary>
     private void PageProc()
     {
-        MaxPageIndex = Result.Count / PageCount;
-        if (Result.Count / (double)PageCount % 1 > 0) MaxPageIndex++;
-        MaxPageIndex--;
+        MaxPageIndex = Math.Max((Result.Count + PageCount - 1) / PageCount - 1, 0); // 没有结果时为0
         if (GetQueryValueToInt("Page", "PageIndex") is int page)
         {
-            PageIndex = page;
-            if (PageIndex < 0) PageIndex = 0;
-            if (PageIndex > MaxPageIndex) PageIndex = MaxPageIndex;
+            PageIndex = Math.Clamp(page, 0, MaxPageIndex);
         }
     }
     /// <summary>
@@ -262,7 +262,8 @@ public class LobbyServerQueryerV1
             {
                 try
                 {
-                    tmp = Result.Where(v => Regex.IsMatch(v.Name, serverName)).ToArray();
+                    var regex = new UserRegex(serverName, ignoreCase: false);
+                    tmp = Result.Where(v => regex.IsMatch(v.Name)).ToArray();
                 }
                 catch (Exception)
                 {
@@ -337,7 +338,7 @@ public class LobbyServerQueryerV1
                 {
                     if (item.Port == val ^ isNot) tmp.Add(item);
                 }
-                Result.AddRange(tmp);
+                ReAdd(tmp);
             }
         }
 
@@ -598,9 +599,6 @@ public class LobbyServerQueryerV1
         {
             IsPlayerQuery = true;
             List<LobbyServerDetailed> tmp = new();
-            var playerCount = LobbyDetailDatas.Sum(v => v.Players?.Length ?? 0);
-            var resultPlayerCount = Result.Sum(v => v.Players?.Length ?? 0);
-
             foreach (var server in Result)
             {
                 if (server.Players is null) continue;
@@ -635,13 +633,13 @@ public class LobbyServerQueryerV1
             long? Version = null;
             if (version.Contains("last") || version.Contains("new"))
             {
-                Version = 0;
+                Version = latestVersion; // 还没获取到最新版本时不过滤
             }
             else if (long.TryParse(version, out var ver))
             {
                 Version = ver;
             }
-            if (version is not null)
+            if (Version is not null)
             {
                 var tmp = Result.Where(v => v.Version == Version);
                 ReAdd(tmp);
@@ -777,7 +775,7 @@ public class LobbyServerQueryerV1
     {
         if (GetQueryValueToBool("AllowNewPlayer", "IsAllowNewPlayer", "IsAllowPlayer") is bool isAllowPlayer)
         {
-            var tmp = Result.Where(v => v.IsServerPaused == isAllowPlayer);
+            var tmp = Result.Where(v => v.IsAllowNewPlayers == isAllowPlayer);
             ReAdd(tmp);
         }
     }
@@ -864,7 +862,7 @@ public class LobbyServerQueryerV1
     {
         if (GetQueryValue("Netid", "OwnerNetid") is string ownerNetid)
         {
-            var tmp = Result.Where(v => v.Description?.Contains(ownerNetid) == true);
+            var tmp = Result.Where(v => v.OwnerNetId?.Equals(ownerNetid.AsSpan().Trim(), true) == true);
             ReAdd(tmp);
         }
 
@@ -919,14 +917,14 @@ public class LobbyServerQueryerV1
                         ids.Add(id);
                     }
                 }
-                var tmp = Result.Where(server => server.ModsInfo.Any(mod => ids.Any(id => id == mod.Id)));
+                var tmp = Result.Where(server => server.ModsInfo?.Any(mod => ids.Any(id => id == mod.Id)) == true);
                 ReAdd(tmp);
             }
             else
             {
                 if (long.TryParse(modId, out var id))
                 {
-                    var tmp = Result.Where(v => v.ModsInfo.Any(v => v.Id == id));
+                    var tmp = Result.Where(v => v.ModsInfo?.Any(v => v.Id == id) == true);
                     ReAdd(tmp);
                 }
             }

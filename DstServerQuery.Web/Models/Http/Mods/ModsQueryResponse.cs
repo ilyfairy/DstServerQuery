@@ -146,6 +146,8 @@ public class WebModsInfoLite
         CreatedTime = store.SteamModInfo.CreatedTime;
 
         Author = store.ModInfoLua?.Author;
+        AuthorSteamId = store.SteamModInfo.CreatorSteamId;
+        IsUGC = store.SteamModInfo.IsUGC;
         ModType = store.ModInfoLua?.DstModType;
         Version = store.ModInfoLua?.Version;
         Tags = store.SteamModInfo.Tags ?? [];

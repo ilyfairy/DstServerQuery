@@ -9,5 +9,5 @@ public class DstPlayerEqualityComparer : IEqualityComparer<DstPlayer>
 
     public bool Equals(DstPlayer? x, DstPlayer? y) => x?.Id == y?.Id;
 
-    public int GetHashCode([DisallowNull] DstPlayer obj) => obj.Id.GetHashCode();
+    public int GetHashCode([DisallowNull] DstPlayer obj) => obj.Id?.GetHashCode() ?? 0; // 大厅数据不可信, Id可能为null
 }

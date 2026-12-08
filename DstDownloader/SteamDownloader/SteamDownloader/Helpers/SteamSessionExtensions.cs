@@ -9,23 +9,19 @@ public static class SteamSessionExtensions
 {
     public static async Task<byte[]> DownloadChunkDataWithRetryAsync(this SteamSession steamSession, uint depotId, DepotManifest.ChunkData chunkData, byte[] depotKey, int retry = 3, CancellationToken cancellationToken = default)
     {
-        if (retry < 0)
-            retry = 1;
-        Exception exception = null!;
-        for (int i = 0; i < retry; i++)
+        retry = Math.Max(retry, 1);
+        for (int i = 1; ; i++)
         {
             try
             {
                 return await steamSession.DownloadChunkDataAsync(depotId, chunkData, depotKey, cancellationToken).ConfigureAwait(false);
             }
-            catch (Exception e)
+            catch (Exception) when (i < retry && !cancellationToken.IsCancellationRequested)
             {
-                if (cancellationToken.IsCancellationRequested)
-                    throw;
-                exception = e;
+                // DownloadChunkDataAsync内部已经换服务器重试过, 这里退避后再试
+                await Task.Delay(TimeSpan.FromSeconds(i), cancellationToken).ConfigureAwait(false);
             }
         }
-        throw exception;
     }
 
     public static async Task DownloadFileDataToStreamAsync(this SteamSession steamSession, Stream stream, uint appId, uint depotId, DepotManifest.FileData fileData, CancellationToken cancellationToken = default)
@@ -59,7 +55,7 @@ public static class SteamSessionExtensions
 
         if (fileData.Chunks.Count == 1)
         {
-            var data = await steamSession.DownloadChunkDataWithRetryAsync(depotId, fileData.Chunks.First(), depotKey, 5, cancellationToken).ConfigureAwait(false);
+            var data = await steamSession.DownloadChunkDataWithRetryAsync(depotId, fileData.Chunks.First(), depotKey, 3, cancellationToken).ConfigureAwait(false);
             await stream.WriteAsync(data, cancellationToken).ConfigureAwait(false);
             return;
         }
@@ -79,7 +75,7 @@ public static class SteamSessionExtensions
                 if (cancellationToken.IsCancellationRequested)
                     return;
 
-                var data = await steamSession.DownloadChunkDataWithRetryAsync(depotId, chunk, depotKey, 5, cancellationToken).ConfigureAwait(false);
+                var data = await steamSession.DownloadChunkDataWithRetryAsync(depotId, chunk, depotKey, 3, cancellationToken).ConfigureAwait(false);
 
                 try
                 {
@@ -102,7 +98,7 @@ public static class SteamSessionExtensions
         {
             foreach (var item in fileData.Chunks.OrderBy(v => v.Offset))
             {
-                var data = await steamSession.DownloadChunkDataWithRetryAsync(depotId, item, depotKey, 5, cancellationToken).ConfigureAwait(false);
+                var data = await steamSession.DownloadChunkDataWithRetryAsync(depotId, item, depotKey, 3, cancellationToken).ConfigureAwait(false);
                 await stream.WriteAsync(data, cancellationToken).ConfigureAwait(false);
             }
         }
@@ -110,14 +106,14 @@ public static class SteamSessionExtensions
 
     public static async Task DownloadFileDataToDirectoryAsync(this SteamSession steamSession, string dir, uint appId, uint depotId, DepotManifest.FileData fileData, CancellationToken cancellationToken = default)
     {
-        var path = Path.Combine(dir, fileData.FileName);
+        var path = SteamHelper.GetSafeFullPath(dir, fileData.FileName);
         if (fileData.Flags.HasFlag(EDepotFileFlag.Directory))
         {
             Directory.CreateDirectory(path);
             return;
         }
 
-        Directory.CreateDirectory(dir);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         using FileStream fs = new(path, FileMode.OpenOrCreate);
 
         if ((long)fileData.TotalSize == fs.Length)
@@ -127,9 +123,11 @@ public static class SteamSessionExtensions
             {
                 return;
             }
-            fs.Seek(0, SeekOrigin.Begin);
         }
 
+        // 旧文件可能比新文件长, 先设置长度避免尾部残留
+        fs.SetLength((long)fileData.TotalSize);
+        fs.Position = 0;
         await steamSession.DownloadFileDataToStreamAsync(fs, appId, depotId, fileData, cancellationToken).ConfigureAwait(false);
     }
 
@@ -166,13 +164,11 @@ public static class SteamSessionExtensions
         Directory.CreateDirectory(dir);
 
         var files = new List<DepotManifest.FileData>();
-
-        HashSet<string> dirs = new();
         foreach (var item in manifestFiles)
         {
-            if(item.Flags.HasFlag(EDepotFileFlag.Directory))
+            if (item.Flags.HasFlag(EDepotFileFlag.Directory))
             {
-                Directory.CreateDirectory(Path.Combine(dir, item.FileName));
+                Directory.CreateDirectory(SteamHelper.GetSafeFullPath(dir, item.FileName));
             }
             else
             {
@@ -180,49 +176,23 @@ public static class SteamSessionExtensions
             }
         }
 
-        if (files.Count == 0)
-            return;
-
-        if(files.Count == 1)
-        {
-            var file = files.First();
-            var fullPath = Path.Combine(dir, file.FileName);
-
-            await DownloadAsync(steamSession, fullPath, file, depotId, depotKey, cancellationToken);
-        }
-
-        if (files.Sum(v => (long)v.TotalSize) <= 10 * 1024 * 1024)
-        {
-            var tasks = files.Select(v =>
-            {
-                var file = files.First();
-                var fullPath = Path.Combine(dir, file.FileName);
-                return DownloadAsync(steamSession, fullPath, file, depotId, depotKey, cancellationToken);
-            });
-            await Task.WhenAll(tasks).ConfigureAwait(false);
-        }
-
+        // 按文件大小分组, 大文件并发低, 小文件并发高
         const int _1mb = 1;
         const int _10mb = 2;
-        const int _max = 2;
-        var sizeGroup = files.OrderByDescending(v => v.TotalSize).GroupBy(v => v.TotalSize switch
+        const int _max = 3;
+        var sizeGroup = files.GroupBy(v => v.TotalSize switch
         {
             <= 1024 * 1024 => _1mb,
             <= 10 * 1024 * 1024 => _10mb,
             _ => _max,
-        });
-        var sFiles = sizeGroup.FirstOrDefault(v => v.Key is _1mb);
-        var lFiles = sizeGroup.FirstOrDefault(v => v.Key is _10mb);
-        var maxFiles = sizeGroup.FirstOrDefault(v => v.Key is _max);
+        }).ToDictionary(v => v.Key);
 
-        if (maxFiles is { })
+        if (sizeGroup.TryGetValue(_max, out var maxFiles))
             await ParallelForEachAsync(maxFiles, 1).ConfigureAwait(false);
-        if (lFiles is { })
+        if (sizeGroup.TryGetValue(_10mb, out var lFiles))
             await ParallelForEachAsync(lFiles, 3).ConfigureAwait(false);
-        if (sFiles is { })
+        if (sizeGroup.TryGetValue(_1mb, out var sFiles))
             await ParallelForEachAsync(sFiles, 10).ConfigureAwait(false);
-
-        return;
 
         Task ParallelForEachAsync(IEnumerable<DepotManifest.FileData> fileDatas, int maxDegreeOfParallelism)
         {
@@ -231,43 +201,25 @@ public static class SteamSessionExtensions
                 CancellationToken = cancellationToken,
                 MaxDegreeOfParallelism = maxDegreeOfParallelism,
             };
-            return Parallel.ForEachAsync(fileDatas, opt, (fileData, cancellationToken) =>
+            return Parallel.ForEachAsync(fileDatas, opt, async (fileData, cancellationToken) =>
             {
-                var fullPath = Path.Combine(dir, fileData.FileName);
+                var fullPath = SteamHelper.GetSafeFullPath(dir, fileData.FileName);
+                Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
 
-                return new ValueTask(DownloadAsync(steamSession, fullPath, fileData, depotId, depotKey, cancellationToken));
-            });
-        }
+                // FileShare.Read: 允许读取校验, 但不允许其他写入者同时写入
+                using FileStream fs = new(fullPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read);
 
-        static Task DownloadAsync(SteamSession steamSession, string fullPath, DepotManifest.FileData fileData, uint depotId, byte[] depotKey, CancellationToken cancellationToken)
-        {
-            try
-            {
-                return Down();
-            }
-            catch (DirectoryNotFoundException)
-            {
-                var d = Path.GetDirectoryName(fullPath)!;
-                if (!Directory.Exists(d))
-                    Directory.CreateDirectory(d);
-
-                return Down();
-            }
-
-            async Task Down()
-            {
-                using FileStream fs = new(fullPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite);
-
-                if(fs.Length == (long)fileData.TotalSize)
+                if (fs.Length == (long)fileData.TotalSize)
                 {
-                    if (fileData.FileHash.SequenceEqual(await SHA1.HashDataAsync(fs, cancellationToken).ConfigureAwait(false)))
+                    var fileSHA1 = await SHA1.HashDataAsync(fs, cancellationToken).ConfigureAwait(false);
+                    if (fileData.FileHash.SequenceEqual(fileSHA1))
                         return;
                 }
 
                 fs.SetLength((long)fileData.TotalSize);
+                fs.Position = 0;
                 await steamSession.DownloadFileDataToStreamAsync(fs, depotId, depotKey, fileData, cancellationToken).ConfigureAwait(false);
-            }
-
+            });
         }
     }
 }

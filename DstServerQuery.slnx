@@ -13,7 +13,6 @@
   <Project Path="DstDownloader\moonsharp\src\MoonSharp.Interpreter.NetCore\MoonSharp.Interpreter.NetCore.csproj" />
   <Project Path="DstDownloader\SteamDownloader\SteamDownloader\SteamDownloader.csproj" />
   <Project Path="DstDownloader\SteamDownloader\SteamKit\SteamKit2\SteamKit2\SteamKit2.csproj" />
-  <Project Path="DstLobbyProxyDownloader\DstLobbyProxyDownloader.csproj" />
   <Project Path="DstServerQuery.EntityFrameworkCore\DstServerQuery.EntityFrameworkCore.csproj" />
   <Project Path="DstServerQuery.Web\DstServerQuery.Web.csproj" />
   <Project Path="DstServerQuery\DstServerQuery.csproj" />

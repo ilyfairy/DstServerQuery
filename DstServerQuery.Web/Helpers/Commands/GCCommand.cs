@@ -25,7 +25,7 @@ public class GCCommand : Command
     public void AddStatus()
     {
         Command statusCommand = new("status", "获取垃圾回收器状态");
-        statusCommand.SetHandler(() =>
+        statusCommand.SetAction(_ =>
         {
             var runningTime = TimeSpan.FromMilliseconds(Environment.TickCount64) - startTime;
             AnsiConsole.Write(
@@ -44,47 +44,48 @@ public class GCCommand : Command
                 });
         });
 
-        AddCommand(statusCommand);
+        Subcommands.Add(statusCommand);
     }
 
     public void AddCollect()
     {
         Command collectCommand = new("collect", "执行垃圾回收");
-        Option<string> g = new("--generation", "回收代系");
-        g.SetDefaultValue("all");
-        g.AddAlias("-g");
-        g.AddCompletions("0", "1", "2", "all");
-        g.AddValidator(v =>
+        Option<string> g = new("--generation", "-g")
         {
-            var value = v.GetValueOrDefault()?.ToString();
+            Description = "回收代系",
+            DefaultValueFactory = _ => "all",
+        };
+        g.CompletionSources.Add("0", "1", "2", "all");
+        g.Validators.Add(v =>
+        {
+            var value = v.GetValueOrDefault<string>();
             if (string.Equals(value, "all", StringComparison.OrdinalIgnoreCase))
             {
                 return;
             }
             if (!int.TryParse(value, out int c) || c is < 0 or > 2)
             {
-                v.ErrorMessage = "参数只能是 all 或 0~2";
+                v.AddError("参数只能是 all 或 0~2");
             }
-            return;
         });
-        collectCommand.AddOption(g);
-        collectCommand.SetHandler(v =>
+        collectCommand.Options.Add(g);
+        collectCommand.SetAction(parseResult =>
         {
+            var v = parseResult.GetValue(g)!;
             if (string.Equals(v, "all", StringComparison.OrdinalIgnoreCase))
             {
                 GC.Collect();
                 System.Console.WriteLine("已完成所有代系垃圾回收");
-                return;
             }
             else
             {
                 var c = int.Parse(v);
-                GC.Collect();
+                GC.Collect(c);
                 System.Console.WriteLine($"已完成第{c}代垃圾回收");
             }
-        }, g);
+        });
 
-        AddCommand(collectCommand);
+        Subcommands.Add(collectCommand);
     }
 
 }

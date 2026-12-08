@@ -1,4 +1,5 @@
 ﻿using System.Diagnostics;
+using System.Text;
 using System.Text.Json.Serialization;
 using DstServerQuery.Converters;
 
@@ -10,31 +11,26 @@ namespace DstServerQuery.Models.Lobby;
 [DebuggerDisplay("{ToString()}")]
 public readonly struct LobbySessionId
 {
-    public readonly byte[] Value { get; }
+    /// <summary>
+    /// 16个ASCII字符, 无效的会话id为null
+    /// </summary>
+    public readonly byte[]? Value { get; }
 
     public LobbySessionId(ReadOnlySpan<byte> sessionId)
     {
-        if (sessionId.Length != 16)
-        {
-            throw new Exception("Invalid session id length");
-        }
+        // 无效值不抛异常, 保持默认值, 避免单个字段让整个区域反序列化失败
+        if (sessionId.Length != 16 || !Ascii.IsValid(sessionId))
+            return;
 
-        foreach (var c in sessionId)
-        {
-            if (c > 127)
-            {
-                throw new Exception("Invalid session id character");
-            }
-        }
-        Value = new byte[16];
-        sessionId.CopyTo(Value);
+        Value = sessionId.ToArray();
     }
 
     public override string ToString()
     {
-        return string.Create(16, Value, (span, value) =>
+        if (Value is null) return string.Empty;
+        return string.Create(Value.Length, Value, (span, value) =>
         {
-            for (var i = 0; i < 16; i++)
+            for (var i = 0; i < value.Length; i++)
             {
                 span[i] = (char)value[i];
             }

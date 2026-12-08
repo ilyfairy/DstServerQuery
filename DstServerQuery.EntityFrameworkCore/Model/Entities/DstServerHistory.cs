@@ -10,7 +10,7 @@ namespace DstServerQuery.EntityFrameworkCore.Model.Entities;
 /// <summary>
 /// 服务器, 保存了几乎不可变的字段
 /// </summary>
-[Index(nameof(Id), nameof(UpdateTime), nameof(Name))]
+[Index(nameof(UpdateTime))] // 清理长期未更新的服务器
 public class DstServerHistory
 {
     /// <summary>
@@ -33,7 +33,8 @@ public class DstServerHistory
 }
 
 
-[Index(nameof(Id), nameof(DateTime))]
+[Index(nameof(ServerId), nameof(DateTime))] // 查询单个服务器的历史
+[Index(nameof(DateTime))] // 清理过期记录
 public class DstServerHistoryItem
 {
     [Key]

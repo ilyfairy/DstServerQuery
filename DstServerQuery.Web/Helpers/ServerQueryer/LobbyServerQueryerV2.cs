@@ -2,6 +2,7 @@ using DstServerQuery.Models;
 using DstServerQuery.Models.Lobby;
 using DstServerQuery.Web.Helpers.ServerQueryer.JsonConverter;
 using System.Net;
+using System.Numerics;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 
@@ -62,101 +63,69 @@ public partial class LobbyServerQueryerV2
 
         HandleSort();
 
-        var result = current.ToArray();
-
-        return result;
+        try
+        {
+            return current.ToArray();
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            throw new QueryArgumentException("正则匹配超时");
+        }
     }
 
 
     private void HandleSort()
     {
-        current = current.OrderByDescending(v => v.RowId);
-        if (queryParams.Sort is null || queryParams.Sort.Value.Value is null)
-            return;
-
-        var sort = queryParams.Sort.Value;
-
-        var sorts = sort.Value.Where(v => v is not null).Take(10).ToArray();
-    
-        foreach (var item in sorts)
+        // 第一个键是主排序, 后面的键依次是次级排序, 最后按RowId降序保证顺序稳定
+        IOrderedEnumerable<LobbyServerDetailed>? ordered = null;
+        foreach (var item in queryParams.Sort?.Value?.Take(10) ?? [])
         {
-            string? sortName = item;
-            bool isDesc = false;
+            if (string.IsNullOrWhiteSpace(item))
+                continue;
 
-            if (item is ['+', .. var val])
+            bool isDesc = item.StartsWith('-');
+            Func<LobbyServerDetailed, object?>? key = item.TrimStart('+', '-').Trim().ToLowerInvariant() switch
             {
-                sortName = val;
-                isDesc = false;
-            }
-            else if (item is ['-', .. var val2])
-            {
-                sortName = val2;
-                isDesc = true;
-            }
+                "hashcode" => v => StableHash(v.Name),
+                "rowid" or "id" => v => v.RowId,
+                "servername" => v => v.Name,
+                "connected" => v => v.Connected,
+                "maxconnections" => v => v.MaxConnections,
+                "season" => v => v.Season.Value,
+                "mode" => v => v.Mode.Value,
+                "ip" => v => v.Address.IP,
+                "intent" => v => v.Intent.Value,
+                "port" => v => v.Port,
+                "days" => v => v.DaysInfo?.Day ?? 0,
+                "daysinseason" => v => v.DaysInfo?.DaysElapsedInSeason ?? 0,
+                _ => null,
+            };
+            if (key is null)
+                continue;
 
-            void HandleOrder<T>(Func<LobbyServerDetailed, T> func)
+            ordered = (ordered, isDesc) switch
             {
-                if (isDesc)
-                {
-                    current = current.OrderByDescending(func);
-                }
-                else
-                {
-                    current = current.OrderBy(func);
-                }
-            }
-
-
-            if (string.IsNullOrWhiteSpace(sortName) || string.Equals("HashCode", sortName, StringComparison.OrdinalIgnoreCase))
-            {
-                HandleOrder(v => v.Name.GetHashCode());
-            }
-            if (string.IsNullOrWhiteSpace(sortName) || string.Equals("RowId", sortName, StringComparison.OrdinalIgnoreCase) || string.Equals("Id", sortName, StringComparison.OrdinalIgnoreCase))
-            {
-                HandleOrder(v => v.RowId);
-            }
-            if (string.Equals("ServerName", sortName, StringComparison.OrdinalIgnoreCase))
-            {
-                HandleOrder(v => v.Name);
-            }
-            else if (string.Equals("Connected", sortName, StringComparison.OrdinalIgnoreCase))
-            {
-                HandleOrder(v => v.Connected);
-            }
-            else if (string.Equals("MaxConnections", sortName, StringComparison.OrdinalIgnoreCase))
-            {
-                HandleOrder(v => v.MaxConnections);
-            }
-            else if (string.Equals("Season", sortName, StringComparison.OrdinalIgnoreCase))
-            {
-                HandleOrder(v => v.Season.Value);
-            }
-            else if (string.Equals("Mode", sortName, StringComparison.OrdinalIgnoreCase))
-            {
-                HandleOrder(v => v.Mode.Value);
-            }
-            else if (string.Equals("IP", sortName, StringComparison.OrdinalIgnoreCase))
-            {
-                HandleOrder(v => v.Address.IP);
-            }
-            else if (string.Equals("Intent", sortName, StringComparison.OrdinalIgnoreCase))
-            {
-                HandleOrder(v => v.Intent.Value);
-            }
-            else if (string.Equals("Port", sortName, StringComparison.OrdinalIgnoreCase))
-            {
-                HandleOrder(v => v.Port);
-            }
-            else if (string.Equals("Days", sortName, StringComparison.OrdinalIgnoreCase))
-            {
-                HandleOrder(v => v.DaysInfo?.Day ?? 0);
-            }
-            else if (string.Equals("DaysInSeason", sortName, StringComparison.OrdinalIgnoreCase))
-            {
-                HandleOrder(v => v.DaysInfo?.DaysElapsedInSeason ?? 0);
-            }
+                (null, false) => current.OrderBy(key),
+                (null, true) => current.OrderByDescending(key),
+                (_, false) => ordered.ThenBy(key),
+                (_, true) => ordered.ThenByDescending(key),
+            };
         }
 
+        current = ordered?.ThenByDescending(v => v.RowId) ?? current.OrderByDescending(v => v.RowId);
+    }
+
+    /// <summary>
+    /// 稳定的字符串哈希 (FNV-1a). string.GetHashCode每次进程启动都不同, 重启后顺序会变
+    /// </summary>
+    private static int StableHash(string? text)
+    {
+        uint hash = 2166136261;
+        foreach (char c in text ?? "")
+        {
+            hash = (hash ^ c) * 16777619;
+        }
+        return (int)hash;
     }
 
     private void HandleServerName()
@@ -173,7 +142,7 @@ public partial class LobbyServerQueryerV2
 
         if (serverName.IsRegex)
         {
-            Regex regex = new(serverName.Value);
+            var regex = CreateRegex(serverName.Value);
             current = current.Where(v => serverName.IsExclude ^ regex.IsMatch(v.Name));
         }
         else
@@ -194,12 +163,12 @@ public partial class LobbyServerQueryerV2
 
         if (playerName.IsRegex)
         {
-            Regex regex = CreateRegex(playerName.Value);
+            var regex = CreateRegex(playerName.Value);
             current = current.Where(v => playerName.IsExclude ^ (v.Players is not null && v.Players.Any(p => regex.IsMatch(p.Name))));
         }
         else
         {
-            current = current.Where(v => playerName.IsExclude ^ (v.Players is not null && v.Players.Any(p => p.Name.Contains(playerName.Value))));
+            current = current.Where(v => playerName.IsExclude ^ (v.Players is not null && v.Players.Any(p => p.Name?.Contains(playerName.Value, StringComparison) == true)));
         }
     }
 
@@ -229,40 +198,29 @@ public partial class LobbyServerQueryerV2
         if (versionString is "string")
             return;
 
-        if (string.Equals(versionString, "latest", StringComparison.OrdinalIgnoreCase))
-        {
-            if (latest == null) return;
-            current = current = current.Where(v => v.Version >= latest);
-            return;
-        }
-
-        Match match = Regex.Match(versionString, @"(?<op>.*?)(?<version>[0-9a-zA-Z]+)");
+        Match match = VersionRegex().Match(versionString);
         if (!match.Success)
         {
             throw new QueryArgumentException("'Version' syntax error");
         }
 
         var op = match.Groups["op"].Value;
-        var _version = match.Groups["version"].Value;
-        long version = 0;
-        if(_version == "latest" && latest != null)
+        long version;
+        if (match.Groups["latest"].Success)
         {
+            // 还没获取到最新版本时不过滤, "latest" 和 "<latest" 行为一致
+            if (latest is null)
+                return;
             version = latest.Value;
+            if (op == "")
+                op = ">=";
         }
-        else if (!long.TryParse(_version, out version))
+        else if (!long.TryParse(match.Groups["version"].ValueSpan, out version))
         {
             throw new QueryArgumentException("not a number");
         }
 
-        current = op switch
-        {
-            "=" or "==" or "" => current.Where(v => v.Version == version),
-            ">" => current.Where(v => v.Version > version),
-            "<" => current.Where(v => v.Version < version),
-            ">=" => current.Where(v => v.Version >= version),
-            "<=" => current.Where(v => v.Version <= version),
-            _ => throw new QueryArgumentException("'Version' syntax error"),
-        };
+        current = current.Where(v => Compare(op, v.Version, version));
     }
 
     private void HandleGameMode()
@@ -313,8 +271,10 @@ public partial class LobbyServerQueryerV2
         }
         
         //如果是CIDR
-        if (IPNetwork.TryParse(queryParams.IP, out var network))
+        if (queryParams.IP.Contains('/'))
         {
+            if (!TryParseNetwork(queryParams.IP, out var network))
+                throw new QueryArgumentException("'IP' syntax error");
             current = current.Where(v => network.Contains(v.Address.IPAddress));
             return;
         }
@@ -331,6 +291,8 @@ public partial class LobbyServerQueryerV2
         current = current.Where(v =>
         {
             var split = v.Address.IP.Split('.');
+            if (split.Length != 4) // IPv6
+                return false;
             for (int i = 0; i < 4; i++)
             {
                 if (ips[i] == "*")
@@ -349,6 +311,29 @@ public partial class LobbyServerQueryerV2
         });
     }
 
+    /// <summary>
+    /// 解析CIDR. IPNetwork.TryParse 不接受主机位非0的写法 (例如 1.2.3.4/24), 这里先把主机位清零
+    /// </summary>
+    private static bool TryParseNetwork(string text, out IPNetwork network)
+    {
+        network = default;
+        if (text.Split('/') is not [var addressText, var prefixText]
+            || !IPAddress.TryParse(addressText.Trim(), out var address)
+            || !int.TryParse(prefixText.Trim(), out var prefix))
+            return false;
+
+        var bytes = address.GetAddressBytes();
+        if (prefix < 0 || prefix > bytes.Length * 8)
+            return false;
+        for (int i = 0; i < bytes.Length; i++)
+        {
+            int bits = Math.Clamp(prefix - i * 8, 0, 8);
+            bytes[i] &= (byte)(0xFF << (8 - bits));
+        }
+        network = new IPNetwork(new IPAddress(bytes), prefix);
+        return true;
+    }
+
     private void HandlePort()
     {
         if (queryParams.Port is null)
@@ -359,27 +344,8 @@ public partial class LobbyServerQueryerV2
         if (portString is "string")
             return;
 
-        Match match = Regex.Match(portString, @"(?<op>[<>=]{0,2}?)(?<port>\d+)");
-        if (!match.Success)
-        {
-            throw new QueryArgumentException("'Port' syntax error");
-        }
-
-        var op = match.Groups["op"].Value;
-        if (!int.TryParse(match.Groups["port"].Value, out var port))
-        {
-            throw new QueryArgumentException("not a number");
-        }
-
-        current = op switch
-        {
-            "=" or "==" or "" => current.Where(v => v.Port == port),
-            ">" => current.Where(v => v.Port > port),
-            "<" => current.Where(v => v.Port < port),
-            ">=" => current.Where(v => v.Port >= port),
-            "<=" => current.Where(v => v.Port <= port),
-            _ => throw new QueryArgumentException("'Port' syntax error"),
-        };
+        var (op, port, _) = ParseCompare(portString, "Port", allowPercent: false);
+        current = current.Where(v => Compare(op, v.Port, port));
     }
 
     private void HandleHost()
@@ -453,11 +419,13 @@ public partial class LobbyServerQueryerV2
 
         var country = queryParams.Country.Value;
 
-        if (country.Value is null)
+        // Value为空并且IsExclude: 排除国家未知的服务器
+        if (country.Value is null or [])
+        {
+            if (country.IsExclude)
+                current = current.Where(v => !string.IsNullOrEmpty(v.Address.IsoCode));
             return;
-
-        if (country.Value.Length == 0)
-            return;
+        }
 
         current = current.Where(v => country.IsExclude ^ country.Value.Any(s => string.Equals(s, v.Address.IsoCode, StringComparison.OrdinalIgnoreCase)));
     }
@@ -477,14 +445,13 @@ public partial class LobbyServerQueryerV2
 
         if (modName.IsRegex)
         {
-            Regex regex = CreateRegex(modName.Value);
-            current = current.Where(v => modName.IsExclude ^ (v.ModsInfo?.Any(m => regex.IsMatch(m.Name ?? string.Empty)) == true));
+            var regex = CreateRegex(modName.Value);
+            current = current.Where(v => modName.IsExclude ^ (v.ModsInfo?.Any(m => regex.IsMatch(m.Name)) == true));
         }
         else
         {
             current = current.Where(v => modName.IsExclude ^ (v.ModsInfo?.Any(m => m.Name?.Contains(modName.Value, StringComparison) is true) == true));
         }
-        var test = current.ToArray();
     }
 
     private void HandleModsId()
@@ -586,47 +553,11 @@ public partial class LobbyServerQueryerV2
             return;
         }
 
-        Match match = DaysCompareRegex().Match(daysString);
-        if (!match.Success)
-        {
-            throw new QueryArgumentException("'Days' syntax error");
-        }
-        bool isPercentage = match.Groups["percentage"].Value == "%";
-
-        var op = match.Groups["op"].Value;
-        if (!int.TryParse(match.Groups["days"].Value, out var day))
-        {
-            throw new QueryArgumentException("not a number");
-        }
-
+        var (op, day, isPercentage) = ParseCompare(daysString, "Days");
         if (isPercentage)
-        {
-            if (day > 100) day = 100;
-            double seasonDaysPercentage = day / 100.0;
-            static double? Div(double? left, double? right) => right == 0 ? 1 : (left / right);
-            // DaysElapsedInSeason 永远小于或等于 TotalDaysSeason-1
-            current = op switch
-            {
-                "=" or "==" or "" => current.Where(v => Div(v.DaysInfo?.DaysElapsedInSeason, v.DaysInfo?.TotalDaysSeason - 1) == seasonDaysPercentage),
-                ">" => current.Where(v => Div(v.DaysInfo?.DaysElapsedInSeason, v.DaysInfo?.TotalDaysSeason - 1) > seasonDaysPercentage),
-                "<" => current.Where(v => Div(v.DaysInfo?.DaysElapsedInSeason, v.DaysInfo?.TotalDaysSeason - 1) < seasonDaysPercentage),
-                ">=" => current.Where(v => Div(v.DaysInfo?.DaysElapsedInSeason, v.DaysInfo?.TotalDaysSeason - 1) >= seasonDaysPercentage),
-                "<=" => current.Where(v => Div(v.DaysInfo?.DaysElapsedInSeason, v.DaysInfo?.TotalDaysSeason - 1) <= seasonDaysPercentage),
-                _ => throw new QueryArgumentException("'Days' syntax error"),
-            };
-        }
+            current = current.Where(v => Compare(op, SeasonPercent(v.DaysInfo), day));
         else
-        {
-            current = op switch
-            {
-                "=" or "==" or "" => current.Where(v => v.DaysInfo?.Day == day),
-                ">" => current.Where(v => v.DaysInfo?.Day > day),
-                "<" => current.Where(v => v.DaysInfo?.Day < day),
-                ">=" => current.Where(v => v.DaysInfo?.Day >= day),
-                "<=" => current.Where(v => v.DaysInfo?.Day <= day),
-                _ => throw new QueryArgumentException("'Days' syntax error"),
-            };
-        }
+            current = current.Where(v => Compare(op, v.DaysInfo?.Day, day));
     }
 
     private void HandleDaysInSeason()
@@ -639,33 +570,22 @@ public partial class LobbyServerQueryerV2
         if (daysInSeasonString is "string")
             return;
 
-        Match match = Regex.Match(daysInSeasonString, @"(?<op>.*?)(?<daysInSeason>\d+)(?<percent>%?)");
-        if (!match.Success)
-        {
-            throw new QueryArgumentException("'DaysInSeason' syntax error");
-        }
+        var (op, daysInSeason, percent) = ParseCompare(daysInSeasonString, "DaysInSeason");
+        if (percent)
+            current = current.Where(v => Compare(op, SeasonPercent(v.DaysInfo), daysInSeason));
+        else
+            current = current.Where(v => Compare(op, v.DaysInfo?.DaysElapsedInSeason, daysInSeason));
+    }
 
-        var op = match.Groups["op"].Value;
-        bool percent = match.Groups["percent"].Value == "%";
-        if (!int.TryParse(match.Groups["daysInSeason"].Value, out var daysInSeason))
-        {
-            throw new QueryArgumentException("not a number");
-        }
-
-        Func<LobbyDaysInfo?, int?> func = daysInfo =>
-        {
-            var r = percent ? (int?)((double?)daysInfo?.DaysElapsedInSeason / daysInfo?.TotalDaysSeason * 100) : daysInfo?.DaysElapsedInSeason;
-            return r;
-        };
-        current = op switch
-        {
-            "=" or "==" or "" => current.Where(v => func(v.DaysInfo) == daysInSeason),
-            ">" => current.Where(v => func(v.DaysInfo) > daysInSeason),
-            ">=" => current.Where(v => func(v.DaysInfo) >= daysInSeason),
-            "<" => current.Where(v => func(v.DaysInfo) < daysInSeason),
-            "<=" => current.Where(v => func(v.DaysInfo) <= daysInSeason),
-            _ => throw new QueryArgumentException("'DaysInSeason' syntax error"),
-        };
+    /// <summary>
+    /// 当前季节已过去的百分比. DaysElapsedInSeason 最大是 TotalDaysSeason-1, 用它做分母让季节第一天是0%, 最后一天是100%
+    /// </summary>
+    private static double? SeasonPercent(LobbyDaysInfo? daysInfo)
+    {
+        if (daysInfo is null)
+            return null;
+        int days = daysInfo.TotalDaysSeason - 1;
+        return days <= 0 ? 100 : daysInfo.DaysElapsedInSeason * 100.0 / days;
     }
 
     private void HandleDescription()
@@ -680,8 +600,8 @@ public partial class LobbyServerQueryerV2
 
         if (description.IsRegex)
         {
-            Regex regex = new(description.Value);
-            current = current.Where(v => description.IsExclude ^ (v.Description is not null && regex.IsMatch(v.Description)));
+            var regex = CreateRegex(description.Value);
+            current = current.Where(v => description.IsExclude ^ regex.IsMatch(v.Description));
         }
         else
         {
@@ -702,8 +622,9 @@ public partial class LobbyServerQueryerV2
         if (queryTags.Value.Length == 0)
             return;
 
+        // 标签精确匹配 (前端从GetTags中选择), 多个标签之间是"或"的关系, 和其它多选筛选一致
         current = current
-            .Where(v => queryTags.IsExclude ^ queryTags.Value.Any(queryTag => v.Tags?.Any(v => queryTag is not null && v.Contains(queryTag, StringComparison.OrdinalIgnoreCase)) == true));
+            .Where(v => queryTags.IsExclude ^ queryTags.Value.Any(queryTag => queryTag is not null && v.Tags?.Contains(queryTag, StringComparer.OrdinalIgnoreCase) == true));
     }
 
     private void HandleMaxConnection()
@@ -716,27 +637,8 @@ public partial class LobbyServerQueryerV2
         if (maxConnectionString is "string")
             return;
 
-        Match match = Regex.Match(maxConnectionString, @"(?<op>.*?)(?<maxConnections>\d+)");
-        if (!match.Success)
-        {
-            throw new QueryArgumentException("'MaxConnections' syntax error");
-        }
-
-        var op = match.Groups["op"].Value;
-        if (!int.TryParse(match.Groups["maxConnections"].Value, out var maxConnections))
-        {
-            throw new QueryArgumentException("not a number");
-        }
-
-        current = op switch
-        {
-            "=" or "==" or "" => current.Where(v => v.MaxConnections == maxConnections),
-            ">" => current.Where(v => v.MaxConnections > maxConnections),
-            "<" => current.Where(v => v.MaxConnections < maxConnections),
-            ">=" => current.Where(v => v.MaxConnections >= maxConnections),
-            "<=" => current.Where(v => v.MaxConnections <= maxConnections),
-            _ => throw new QueryArgumentException("'MaxConnections' syntax error"),
-        };
+        var (op, maxConnections, _) = ParseCompare(maxConnectionString, "MaxConnections", allowPercent: false);
+        current = current.Where(v => Compare(op, v.MaxConnections, maxConnections));
     }
 
     private void HandleConnected()
@@ -749,32 +651,11 @@ public partial class LobbyServerQueryerV2
         if (connectedString is "string")
             return;
 
-        Match match = Regex.Match(connectedString, @"(?<op>.*?)(?<connected>\d+)(?<percent>%?)");
-        if (!match.Success)
-        {
-            throw new QueryArgumentException("'Connected' syntax error");
-        }
-
-        var op = match.Groups["op"].Value;
-        bool percent = match.Groups["percent"].Value == "%";
-        if (!int.TryParse(match.Groups["connected"].Value, out var connected))
-        {
-            throw new QueryArgumentException("not a number");
-        }
-
-        int? func(int cur, int max)
-        {
-            return percent ? (int)((double)cur / max * 100) : cur;
-        }
-        current = op switch
-        {
-            "" or "==" or "" => current.Where(v => func(v.Connected, v.MaxConnections) == connected),
-            ">" => current.Where(v => func(v.Connected, v.MaxConnections) > connected),
-            ">=" => current.Where(v => func(v.Connected, v.MaxConnections) >= connected),
-            "<" => current.Where(v => func(v.Connected, v.MaxConnections) < connected),
-            "<=" => current.Where(v => func(v.Connected, v.MaxConnections) <= connected),
-            _ => throw new QueryArgumentException("'Connected' syntax error"),
-        };
+        var (op, connected, percent) = ParseCompare(connectedString, "Connected");
+        if (percent)
+            current = current.Where(v => Compare(op, v.MaxConnections > 0 ? (int)((double)v.Connected / v.MaxConnections * 100) : null, connected));
+        else
+            current = current.Where(v => Compare(op, v.Connected, connected));
     }
 
     private void HandlePlayerPrefab()
@@ -789,12 +670,12 @@ public partial class LobbyServerQueryerV2
 
         if (playerPrefab.IsRegex)
         {
-            Regex regex = CreateRegex(playerPrefab.Value);
+            var regex = CreateRegex(playerPrefab.Value);
             current = current.Where(v => playerPrefab.IsExclude ^ (v.Players is not null && v.Players.Any(p => regex.IsMatch(p.Prefab))));
         }
         else
         {
-            current = current.Where(v => playerPrefab.IsExclude ^ v.Players?.Any(p => p.Prefab.Contains(playerPrefab.Value, StringComparison)) == true);
+            current = current.Where(v => playerPrefab.IsExclude ^ v.Players?.Any(p => p.Prefab?.Contains(playerPrefab.Value, StringComparison) == true) == true);
         }
     }
 
@@ -866,26 +747,56 @@ public partial class LobbyServerQueryerV2
     }
 
 
-    private Regex CreateRegex(string pattern)
+    private UserRegex CreateRegex(string pattern)
     {
         try
         {
-            return new Regex(pattern, RegexOptions, TimeSpan.FromSeconds(3));
+            return new UserRegex(pattern, RegexOptions.HasFlag(RegexOptions.IgnoreCase));
         }
-        catch (Exception ex)
+        catch (ArgumentException ex)
         {
-            throw new QueryArgumentException(ex.Message);
+            throw new QueryArgumentException($"正则表达式错误: {ex.Message}");
         }
     }
 
-    [GeneratedRegex(@"(?<a>(\d+|\*))\.(?<b>\d+|\*)\.(?<c>\d+|\*)\.(?<d>\d+|\*)")]
+    /// <summary>
+    /// 解析比较表达式, 例如 "&gt;=10", "&lt;= 5", "=50%"
+    /// </summary>
+    private static (string Op, int Value, bool IsPercent) ParseCompare(string text, string name, bool allowPercent = true)
+    {
+        Match match = CompareRegex().Match(text);
+        if (!match.Success || (!allowPercent && match.Groups["percent"].Success))
+            throw new QueryArgumentException($"'{name}' syntax error");
+        if (!int.TryParse(match.Groups["value"].ValueSpan, out var value))
+            throw new QueryArgumentException("not a number");
+        return (match.Groups["op"].Value, value, match.Groups["percent"].Success);
+    }
+
+    private static bool Compare<T>(string op, T? left, T right) where T : struct, IComparisonOperators<T, T, bool>
+    {
+        if (left is not { } value)
+            return false;
+        return op switch
+        {
+            ">" => value > right,
+            "<" => value < right,
+            ">=" => value >= right,
+            "<=" => value <= right,
+            _ => value == right, // "" "=" "=="
+        };
+    }
+
+    [GeneratedRegex(@"^\s*(?<a>\d+|\*)\.(?<b>\d+|\*)\.(?<c>\d+|\*)\.(?<d>\d+|\*)\s*$")]
     private static partial Regex IPRegex();
 
     [GeneratedRegex(@"^\s*(?<min>\d+)?\s*-\s*(?<max>\d+)?\s*$")]
     private static partial Regex DaysRangeRegex();
 
-    [GeneratedRegex(@"^\s*(?<op><=|>=|==|<|>|=)?\s*(?<days>\d+)(?<percentage>%)?\s*$")]
-    private static partial Regex DaysCompareRegex();
+    [GeneratedRegex(@"^\s*(?<op><=|>=|==|<|>|=)?\s*(?<value>\d+)\s*(?<percent>%)?\s*$")]
+    private static partial Regex CompareRegex();
+
+    [GeneratedRegex(@"^\s*(?<op><=|>=|==|<|>|=)?\s*(?:(?<latest>latest)|(?<version>\d+))\s*$", RegexOptions.IgnoreCase)]
+    private static partial Regex VersionRegex();
 }
 
 /// <summary>
@@ -920,8 +831,9 @@ public record ListQueryParams
 
 
     /// <summary>
-    /// 排序, 默认根据字符串HashCode升序排序<br/>
-    /// 可以使用|分割,进行多个排序, 使用+-前缀代表升序或者降序排序<br/>
+    /// 排序, 默认按RowId降序<br/>
+    /// 可以使用|分割进行多个排序, 第一个是主排序; 使用+-前缀代表升序或者降序排序<br/>
+    /// 可选: ServerName Connected MaxConnections Season Mode IP Intent Port Days DaysInSeason RowId HashCode<br/>
     /// IsExclude属性无效
     /// </summary>
     [JsonConverter(typeof(StringArrayJsonConverter))]

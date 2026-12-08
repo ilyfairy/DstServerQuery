@@ -21,10 +21,11 @@ public class SteamRemoteStorage(SteamSession steamSession) : InterfaceBase(steam
         }
 
         Uri url = new(WebApiBaseAddress, "/ISteamRemoteStorage/GetPublishedFileDetails/v1/");
-        FormUrlEncodedContent content = new(list);
-        var response = await steamSession.HttpClient.PostAsync(url, content, cancellationToken).ConfigureAwait(false);
-        var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
-        WebApiResponse<GetPublishedFileDetailsResponse>? r = await JsonSerializer.DeserializeAsync<WebApiResponse<GetPublishedFileDetailsResponse>>(stream, JsonOptions, cancellationToken);
+        using FormUrlEncodedContent content = new(list);
+        using var response = await steamSession.HttpClient.PostAsync(url, content, cancellationToken).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+        using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        WebApiResponse<GetPublishedFileDetailsResponse>? r = await JsonSerializer.DeserializeAsync<WebApiResponse<GetPublishedFileDetailsResponse>>(stream, JsonOptions, cancellationToken).ConfigureAwait(false);
 
         return r?.Response ?? throw new ArgumentNullException("response");
     }

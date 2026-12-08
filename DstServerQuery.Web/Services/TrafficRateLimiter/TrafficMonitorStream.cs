@@ -68,8 +68,7 @@ public class TrafficMonitorStream(IHttpResponseBodyFeature httpResponseBodyFeatu
 
     public override IAsyncResult BeginRead(byte[] buffer, int offset, int count, AsyncCallback? callback, object? state)
     {
-        Bytes += count;
-        return BaseStream.BeginRead(buffer, offset, count, callback, state);
+        return BaseStream.BeginRead(buffer, offset, count, callback, state); // 读不算响应流量
     }
 
     public override IAsyncResult BeginWrite(byte[] buffer, int offset, int count, AsyncCallback? callback, object? state)
@@ -92,7 +91,7 @@ public class TrafficMonitorStream(IHttpResponseBodyFeature httpResponseBodyFeatu
 
     public override void WriteByte(byte value)
     {
-        Bytes += value;
+        Bytes += 1;
         BaseStream.WriteByte(value);
     }
 

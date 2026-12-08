@@ -20,12 +20,12 @@ public class RegexValueJsonConverter : JsonConverter<RegexValue>
         }
         else
         {
-            return JsonSerializer.Deserialize<RegexValue>(ref reader);
+            return JsonSerializer.Deserialize<RegexValue>(ref reader, options); // 使用MVC的选项, 属性名不区分大小写
         }
     }
 
     public override void Write(Utf8JsonWriter writer, RegexValue value, JsonSerializerOptions options)
     {
-        JsonSerializer.Serialize(writer, value);
+        JsonSerializer.Serialize(writer, value, options);
     }
 }

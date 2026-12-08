@@ -1,6 +1,5 @@
 ﻿using DstServerQuery.Helpers;
 using DstServerQuery.Models;
-using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -15,7 +14,11 @@ public class IPAddressStringConverter : JsonConverter<IPAddressInfo>
 
     public override IPAddressInfo? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
     {
-        Debug.Assert(reader.TokenType != JsonTokenType.Null);
+        if (reader.TokenType != JsonTokenType.String)
+        {
+            reader.Skip();
+            return DstConverterHelper.ParseAddress(string.Empty); // 无效地址
+        }
 
         if (reader.ValueSpan.SequenceEqual("127.0.0.1"u8))
         {

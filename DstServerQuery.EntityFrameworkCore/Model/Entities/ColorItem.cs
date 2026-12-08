@@ -1,9 +1,7 @@
-﻿using Microsoft.EntityFrameworkCore;
-using System.ComponentModel.DataAnnotations;
+﻿using System.ComponentModel.DataAnnotations;
 
 namespace DstServerQuery.EntityFrameworkCore.Model.Entities;
 
-[Index(nameof(Name), IsUnique = true)]
 public abstract class ColorItem
 {
     [Required, Key]

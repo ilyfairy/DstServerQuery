@@ -18,12 +18,12 @@ namespace DstServerQuery.Web.Migrations.SqlServer
 #pragma warning disable 612, 618
             modelBuilder
                 .UseCollation("Chinese_PRC_BIN")
-                .HasAnnotation("ProductVersion", "8.0.0")
+                .HasAnnotation("ProductVersion", "10.0.15")
                 .HasAnnotation("Relational:MaxIdentifierLength", 128);
 
             SqlServerModelBuilderExtensions.UseIdentityColumns(modelBuilder);
 
-            modelBuilder.Entity("DstServerQuery.EntityFrameworkCore.Models.Entities.DstDaysInfo", b =>
+            modelBuilder.Entity("DstServerQuery.EntityFrameworkCore.Model.Entities.DstDaysInfo", b =>
                 {
                     b.Property<long>("Id")
                         .ValueGeneratedOnAdd()
@@ -42,10 +42,10 @@ namespace DstServerQuery.Web.Migrations.SqlServer
 
                     b.HasKey("Id");
 
-                    b.ToTable("DaysInfos", (string)null);
+                    b.ToTable("DaysInfos");
                 });
 
-            modelBuilder.Entity("DstServerQuery.EntityFrameworkCore.Models.Entities.DstPlayer", b =>
+            modelBuilder.Entity("DstServerQuery.EntityFrameworkCore.Model.Entities.DstPlayer", b =>
                 {
                     b.Property<string>("Id")
                         .HasColumnType("nvarchar(450)");
@@ -61,10 +61,10 @@ namespace DstServerQuery.Web.Migrations.SqlServer
 
                     b.HasIndex("Name", "Platform");
 
-                    b.ToTable("Players", (string)null);
+                    b.ToTable("Players");
                 });
 
-            modelBuilder.Entity("DstServerQuery.EntityFrameworkCore.Models.Entities.DstServerHistory", b =>
+            modelBuilder.Entity("DstServerQuery.EntityFrameworkCore.Model.Entities.DstServerHistory", b =>
                 {
                     b.Property<string>("Id")
                         .HasColumnType("nvarchar(450)");
@@ -85,7 +85,7 @@ namespace DstServerQuery.Web.Migrations.SqlServer
 
                     b.Property<string>("Name")
                         .IsRequired()
-                        .HasColumnType("nvarchar(450)");
+                        .HasColumnType("nvarchar(max)");
 
                     b.Property<int>("Platform")
                         .HasColumnType("int");
@@ -98,12 +98,12 @@ namespace DstServerQuery.Web.Migrations.SqlServer
 
                     b.HasKey("Id");
 
-                    b.HasIndex("Id", "UpdateTime", "Name");
+                    b.HasIndex("UpdateTime");
 
-                    b.ToTable("ServerHistories", (string)null);
+                    b.ToTable("ServerHistories");
                 });
 
-            modelBuilder.Entity("DstServerQuery.EntityFrameworkCore.Models.Entities.DstServerHistoryItem", b =>
+            modelBuilder.Entity("DstServerQuery.EntityFrameworkCore.Model.Entities.DstServerHistoryItem", b =>
                 {
                     b.Property<long>("Id")
                         .ValueGeneratedOnAdd()
@@ -132,18 +132,18 @@ namespace DstServerQuery.Web.Migrations.SqlServer
 
                     b.HasKey("Id");
 
+                    b.HasIndex("DateTime");
+
                     b.HasIndex("DaysInfoId")
                         .IsUnique()
                         .HasFilter("[DaysInfoId] IS NOT NULL");
 
-                    b.HasIndex("ServerId");
+                    b.HasIndex("ServerId", "DateTime");
 
-                    b.HasIndex("Id", "DateTime");
-
-                    b.ToTable("ServerHistoryItems", (string)null);
+                    b.ToTable("ServerHistoryItems");
                 });
 
-            modelBuilder.Entity("DstServerQuery.EntityFrameworkCore.Models.Entities.HistoryServerItemPlayer", b =>
+            modelBuilder.Entity("DstServerQuery.EntityFrameworkCore.Model.Entities.HistoryServerItemPlayer", b =>
                 {
                     b.Property<long>("HistoryServerItemId")
                         .HasColumnType("bigint");
@@ -155,10 +155,10 @@ namespace DstServerQuery.Web.Migrations.SqlServer
 
                     b.HasIndex("PlayerId");
 
-                    b.ToTable("HistoryServerItemPlayerPair", (string)null);
+                    b.ToTable("HistoryServerItemPlayerPair");
                 });
 
-            modelBuilder.Entity("DstServerQuery.EntityFrameworkCore.Models.Entities.ServerCountInfo", b =>
+            modelBuilder.Entity("DstServerQuery.EntityFrameworkCore.Model.Entities.ServerCountInfo", b =>
                 {
                     b.Property<int>("Id")
                         .ValueGeneratedOnAdd()
@@ -207,10 +207,12 @@ namespace DstServerQuery.Web.Migrations.SqlServer
 
                     b.HasKey("Id");
 
-                    b.ToTable("ServerHistoryCountInfos", (string)null);
+                    b.HasIndex("UpdateDate");
+
+                    b.ToTable("ServerHistoryCountInfos");
                 });
 
-            modelBuilder.Entity("DstServerQuery.EntityFrameworkCore.Models.Entities.TagColorItem", b =>
+            modelBuilder.Entity("DstServerQuery.EntityFrameworkCore.Model.Entities.TagColorItem", b =>
                 {
                     b.Property<string>("Name")
                         .HasColumnType("nvarchar(450)");
@@ -221,19 +223,16 @@ namespace DstServerQuery.Web.Migrations.SqlServer
 
                     b.HasKey("Name");
 
-                    b.HasIndex("Name")
-                        .IsUnique();
-
-                    b.ToTable("TagColors", (string)null);
+                    b.ToTable("TagColors");
                 });
 
-            modelBuilder.Entity("DstServerQuery.EntityFrameworkCore.Models.Entities.DstServerHistoryItem", b =>
+            modelBuilder.Entity("DstServerQuery.EntityFrameworkCore.Model.Entities.DstServerHistoryItem", b =>
                 {
-                    b.HasOne("DstServerQuery.EntityFrameworkCore.Models.Entities.DstDaysInfo", "DaysInfo")
+                    b.HasOne("DstServerQuery.EntityFrameworkCore.Model.Entities.DstDaysInfo", "DaysInfo")
                         .WithOne("ServerItem")
-                        .HasForeignKey("DstServerQuery.EntityFrameworkCore.Models.Entities.DstServerHistoryItem", "DaysInfoId");
+                        .HasForeignKey("DstServerQuery.EntityFrameworkCore.Model.Entities.DstServerHistoryItem", "DaysInfoId");
 
-                    b.HasOne("DstServerQuery.EntityFrameworkCore.Models.Entities.DstServerHistory", "Server")
+                    b.HasOne("DstServerQuery.EntityFrameworkCore.Model.Entities.DstServerHistory", "Server")
                         .WithMany("Items")
                         .HasForeignKey("ServerId")
                         .OnDelete(DeleteBehavior.Cascade)
@@ -244,15 +243,15 @@ namespace DstServerQuery.Web.Migrations.SqlServer
                     b.Navigation("Server");
                 });
 
-            modelBuilder.Entity("DstServerQuery.EntityFrameworkCore.Models.Entities.HistoryServerItemPlayer", b =>
+            modelBuilder.Entity("DstServerQuery.EntityFrameworkCore.Model.Entities.HistoryServerItemPlayer", b =>
                 {
-                    b.HasOne("DstServerQuery.EntityFrameworkCore.Models.Entities.DstServerHistoryItem", "HistoryServerItem")
+                    b.HasOne("DstServerQuery.EntityFrameworkCore.Model.Entities.DstServerHistoryItem", "HistoryServerItem")
                         .WithMany()
                         .HasForeignKey("HistoryServerItemId")
                         .OnDelete(DeleteBehavior.Restrict)
                         .IsRequired();
 
-                    b.HasOne("DstServerQuery.EntityFrameworkCore.Models.Entities.DstPlayer", "Player")
+                    b.HasOne("DstServerQuery.EntityFrameworkCore.Model.Entities.DstPlayer", "Player")
                         .WithMany()
                         .HasForeignKey("PlayerId")
                         .OnDelete(DeleteBehavior.Restrict)
@@ -263,13 +262,13 @@ namespace DstServerQuery.Web.Migrations.SqlServer
                     b.Navigation("Player");
                 });
 
-            modelBuilder.Entity("DstServerQuery.EntityFrameworkCore.Models.Entities.DstDaysInfo", b =>
+            modelBuilder.Entity("DstServerQuery.EntityFrameworkCore.Model.Entities.DstDaysInfo", b =>
                 {
                     b.Navigation("ServerItem")
                         .IsRequired();
                 });
 
-            modelBuilder.Entity("DstServerQuery.EntityFrameworkCore.Models.Entities.DstServerHistory", b =>
+            modelBuilder.Entity("DstServerQuery.EntityFrameworkCore.Model.Entities.DstServerHistory", b =>
                 {
                     b.Navigation("Items");
                 });

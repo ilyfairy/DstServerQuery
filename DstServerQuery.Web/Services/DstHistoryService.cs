@@ -17,14 +17,24 @@ public class DstHistoryService(ILogger<DstHistoryService> logger, DstWebConfig c
     private readonly CancellationTokenSource cts = new();
     private readonly TimeSpan historyLiteUpdateInterval = TimeSpan.FromSeconds(config.HistoryLiteUpdateInterval ?? 10 * 60);
     private readonly ConcurrentDictionary<string, LobbyServerDetailed> working = new();
-    private readonly SemaphoreSlim chunkUpdateLock = new(1);
-    private bool serverWorking = false;
+    private readonly SemaphoreSlim chunkUpdateLock = new(1, 1);
+    private int liteUpdating = 0; // 简略信息写库是否正在进行
 
     private DateTimeOffset lastHistoryLiteUpdate;
 
 
     public Task StartAsync(CancellationToken cancellationToken)
     {
+        using (var scope = serviceScopeFactory.CreateScope())
+        {
+            if (config.IsDisabledInsertDatabase is not true && scope.ServiceProvider.GetRequiredService<DstDbContext>().Database.IsInMemory())
+            {
+                // 写历史记录用的 EFCore.BulkExtensions 不支持内存数据库
+                logger.LogWarning("内存数据库不支持写入历史记录, 已跳过. 请设置 DstConfig:IsDisabledInsertDatabase=true");
+                return Task.CompletedTask;
+            }
+        }
+
         if (config.IsDisabledInsertDatabase is not true)
         {
             lobbyServerManager.DetailsChunkUpdated += LobbyServerManager_DetailsChunkUpdated;
@@ -47,10 +57,17 @@ public class DstHistoryService(ILogger<DstHistoryService> logger, DstWebConfig c
         using var db = scope.ServiceProvider.GetRequiredService<DstDbContext>();
         db.Database.SetCommandTimeout(TimeSpan.FromSeconds(60));
 
+        try
+        {
+            await chunkUpdateLock.WaitAsync(cts.Token); // 在try外面取消时不会执行finally里的Release
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
 
         try
         {
-            await chunkUpdateLock.WaitAsync(cts.Token);
 #if DEBUG
             foreach (var item in chunk)
             {
@@ -92,26 +109,41 @@ public class DstHistoryService(ILogger<DstHistoryService> logger, DstWebConfig c
         if (updateDateTime - lastHistoryLiteUpdate <= historyLiteUpdateInterval) // 更新间隔
             return;
 
+        // 上一轮还没写完时跳过这一轮, 避免写库慢时多轮并发堆积
+        if (Interlocked.Exchange(ref liteUpdating, 1) == 1)
+        {
+            logger.LogWarning("上一次历史信息写入还未完成, 跳过本次");
+            return;
+        }
+
         lastHistoryLiteUpdate = updateDateTime;
 
         logger.LogInformation("历史信息储存数据库");
-        using var scope = serviceScopeFactory.CreateScope();
-        var dbContext = scope.ServiceProvider.GetRequiredService<DstDbContext>();
-
-        ICollection<LobbyServerDetailed> servers = e.Servers.ToArray();
-
         try
         {
+            using var scope = serviceScopeFactory.CreateScope();
+            var dbContext = scope.ServiceProvider.GetRequiredService<DstDbContext>();
+
+            ICollection<LobbyServerDetailed> servers = e.Servers.ToArray();
+
             await historyCountManager.AddAsync(servers, updateDateTime, cts.Token);
-            serverWorking = true;
             await UpdatedLite(dbContext, servers);
-            serverWorking = false;
         }
         catch (Exception ex)
         {
             logger.LogError(ex, "UpdateHistoryServer失败");
         }
+        finally
+        {
+            Volatile.Write(ref liteUpdating, 0);
+        }
     }
+
+    /// <summary>
+    /// 有效的玩家, 同一个服务器内按NetId去重. 大厅数据不可信, 单个异常玩家不能让整批写入失败
+    /// </summary>
+    private static IEnumerable<LobbyPlayerInfo> ValidPlayers(LobbyServerDetailed server)
+        => server.Players?.Where(v => !string.IsNullOrEmpty(v?.NetId)).DistinctBy(v => v.NetId) ?? [];
 
     private async Task EnsureServersCreated(DstDbContext dbContext, ICollection<LobbyServerDetailed> servers)
     {
@@ -157,7 +189,7 @@ public class DstHistoryService(ILogger<DstHistoryService> logger, DstWebConfig c
             updatePlayers.Add(new DstPlayer()
             {
                 Id = item.Value.NetId,
-                Name = item.Value.Name,
+                Name = item.Value.Name ?? "",
                 Platform = item.Key.Platform,
             });
         }
@@ -205,9 +237,7 @@ public class DstHistoryService(ILogger<DstHistoryService> logger, DstWebConfig c
         dbContext.ChangeTracker.QueryTrackingBehavior = QueryTrackingBehavior.NoTracking;
         await EnsureServersCreated(dbContext, servers);
 
-        var ServerPlayerKV = servers.SelectMany(s =>
-            s.Players?.Select(v => KeyValuePair.Create(s, v)) ?? []
-            );
+        var ServerPlayerKV = servers.SelectMany(s => ValidPlayers(s).Select(v => KeyValuePair.Create(s, v)));
         await EnsurePlayersCreated(dbContext, ServerPlayerKV);
 
         List<DstServerHistoryItem> items = new();
@@ -227,11 +257,11 @@ public class DstHistoryService(ILogger<DstHistoryService> logger, DstWebConfig c
             //dbContext.ServerHistoryItems.Add(hItem);
             items.Add(hItem);
 
-            pairs.AddRange(item.Players?.Select(v => new HistoryServerItemPlayer()
+            pairs.AddRange(ValidPlayers(item).Select(v => new HistoryServerItemPlayer()
             {
                 HistoryServerItem = hItem,
                 PlayerId = v.NetId
-            }) ?? []);
+            }));
         }
 
         try
@@ -243,6 +273,7 @@ public class DstHistoryService(ILogger<DstHistoryService> logger, DstWebConfig c
         catch (Exception ex)
         {
             logger.LogError(ex, "History Item更新失败");
+            return; // 条目没有写入就没有Id, 玩家关系会全部指向Id=0
         }
 
         foreach (var item in pairs)

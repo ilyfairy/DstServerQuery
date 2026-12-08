@@ -15,7 +15,8 @@ public class LobbyDaysInfoConverter : JsonConverter<LobbyDaysInfo>
         }
         if (reader.TokenType is not JsonTokenType.String)
         {
-            throw new Exception("不是一个字符串");
+            reader.Skip(); // 不让单个字段导致整个区域反序列化失败
+            return null;
         }
         if (reader.ValueSpan.Length <= 128)
         {

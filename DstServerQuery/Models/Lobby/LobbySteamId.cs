@@ -1,4 +1,5 @@
 ﻿using System.Diagnostics;
+using System.Globalization;
 using System.Text;
 using System.Text.Json.Serialization;
 using DstServerQuery.Converters;
@@ -14,18 +15,15 @@ public readonly struct LobbySteamId
 
     public LobbySteamId(ReadOnlySpan<byte> id)
     {
-        Span<char> number = stackalloc char[id.Length];
-        for (var i = 0; i < id.Length; i++)
+        // 只有纯ASCII数字且不溢出时才作为数字, 否则保留原字符串
+        if (ulong.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out var value))
         {
-            var c = (char)id[i];
-            if (!char.IsNumber(c))
-            {
-                String = Encoding.UTF8.GetString(id);
-                return;
-            }
-            number[i] = c;
+            Value = value;
         }
-        Value = ulong.Parse(number);
+        else
+        {
+            String = Encoding.UTF8.GetString(id);
+        }
     }
 
     public override string ToString()
@@ -36,7 +34,7 @@ public readonly struct LobbySteamId
         }
         else
         {
-            return Value.ToString();
+            return Value.ToString(CultureInfo.InvariantCulture);
         }
     }
 
@@ -55,7 +53,7 @@ public readonly struct LobbySteamId
         }
         else
         {
-            if (ulong.TryParse(str, out var number))
+            if (ulong.TryParse(str, NumberStyles.Integer, CultureInfo.InvariantCulture, out var number))
             {
                 return Value == number;
             }

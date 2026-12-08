@@ -8,7 +8,7 @@ namespace DstServerQuery.Models.Lobby;
 /// <summary>
 /// 单个服务器列表详细信息, 用于反序列化
 /// </summary>
-public class LobbyServerDetailed : LobbyServer, ILobbyServerDetailedV1, ILobbyServerDetailedV2
+public class LobbyServerDetailed : LobbyServer, ILobbyServerDetailedV1, ILobbyServerDetailsV2
 {
     [JsonPropertyName("players")]
     [JsonConverter(typeof(LobbyPlayersInfoConverter))]
@@ -48,9 +48,18 @@ public class LobbyServerDetailed : LobbyServer, ILobbyServerDetailedV1, ILobbySe
     [JsonConverter(typeof(LobbyDaysInfoConverter))]
     public LobbyDaysInfo? DaysInfo { get; set; } //天数信息
 
+    /// <summary>
+    /// 世界设置原文 (base64压缩的Lua). 只有单独请求房间详情时才解析成 <see cref="WorldGen"/>, 批量更新时直接丢弃 (省内存)
+    /// </summary>
     [JsonPropertyName("worldgen")]
     [JsonConverter(typeof(LobbyWorldGenConverter))]
-    public object? WorldGen { get; set; } //世界配置
+    public string? WorldGenRaw { get; set; }
+
+    /// <summary>
+    /// 解析后的世界设置, 只有单独请求过详情的房间才有
+    /// </summary>
+    [JsonIgnore]
+    public LobbyWorldGen[]? WorldGen { get; set; }
 
     [JsonPropertyName("Users")]
     public object? Users { get; set; } //始终为null
@@ -62,6 +71,16 @@ public class LobbyServerDetailed : LobbyServer, ILobbyServerDetailedV1, ILobbySe
     public void UpdateFrom(LobbyServerDetailed lobbyServerDetailed)
     {
         base.UpdateFrom(lobbyServerDetailed);
+        CopyDetailsFrom(lobbyServerDetailed);
+    }
+
+    /// <summary>
+    /// 只复制详细信息部分 (包括详细信息标志和时间)
+    /// </summary>
+    internal void CopyDetailsFrom(LobbyServerDetailed lobbyServerDetailed)
+    {
+        _IsDetailed = lobbyServerDetailed._IsDetailed;
+        _LastDetailedUpdate = lobbyServerDetailed._LastDetailedUpdate;
         Players = lobbyServerDetailed.Players;
         LastPing = lobbyServerDetailed.LastPing;
         Description = lobbyServerDetailed.Description;

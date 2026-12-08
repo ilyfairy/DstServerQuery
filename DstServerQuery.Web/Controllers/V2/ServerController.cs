@@ -2,14 +2,15 @@
 using DstServerQuery;
 using DstServerQuery.EntityFrameworkCore;
 using DstServerQuery.EntityFrameworkCore.Model;
+using DstServerQuery.Helpers;
 using DstServerQuery.Models.Lobby;
 using DstServerQuery.Models.Lobby.Interfaces.V2;
 using DstServerQuery.Services;
 using DstServerQuery.Web.Helpers.ServerQueryer;
 using DstServerQuery.Web.Models.Http;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.Extensions.Caching.Memory;
+using System.Text.Json;
 
 namespace DstServerQuery.Web.Controllers.V2;
 
@@ -19,7 +20,6 @@ namespace DstServerQuery.Web.Controllers.V2;
 [ApiController]
 [ApiVersion(2.0)]
 [Route("api/v{version:apiVersion}/[controller]")]
-[EnableRateLimiting("fixed")]
 public class ServerController(
     ILogger<ServerController> logger,
     LobbyServerManager lobbyDetailsManager,
@@ -70,9 +70,10 @@ public class ServerController(
     /// <response code="200">获取成功</response>
     /// <response code="400">参数错误</response>
     /// <response code="404">找不到游戏服务器</response>
+    /// <response code="504">请求大厅超时</response>
     /// <returns></returns>
     [HttpPost("Details/{id}")]
-    [ProducesResponseType<ILobbyServerDetailedV2>(200)]
+    [ProducesResponseType<ServerDetailsResponse>(200)]
     [ProducesResponseType<ResponseBase>(404)]
     [ProducesResponseType<ResponseBase>(400)]
     [Produces("application/json")]
@@ -84,18 +85,27 @@ public class ServerController(
             return ResponseBase.BadRequest();
         }
 
-        CancellationTokenSource cts = new();
+        // 同一个服务器10秒内只真正强制刷新一次, 防止被用来放大对大厅的请求
+        if (forceUpdate)
+        {
+            var forceKey = $"ForceUpdate:{id}";
+            if (memoryCache.TryGetValue(forceKey, out _))
+                forceUpdate = false;
+            else
+                memoryCache.Set(forceKey, true, TimeSpan.FromSeconds(10));
+        }
+
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(HttpContext.RequestAborted);
         cts.CancelAfter(15000);
-        var cancellationToken = CancellationTokenSource.CreateLinkedTokenSource(cts.Token, HttpContext.RequestAborted).Token;
 
         LobbyServerDetailed? info;
         try
         {
-            info = await lobbyServerManager.GetDetailedByRowIdAsync(id, forceUpdate, cancellationToken);
+            info = await lobbyServerManager.GetDetailedByRowIdAsync(id, forceUpdate, cts.Token);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (!HttpContext.RequestAborted.IsCancellationRequested)
         {
-            return NoContent();
+            return ResponseBase.From(new ResponseBase() { Error = "Lobby request timeout" }, 504);
         }
 
         if (info == null)
@@ -123,14 +133,14 @@ public class ServerController(
     /// <response code="200">获取成功</response>
     /// <response code="400">参数错误</response>
     /// <response code="404">找不到游戏服务器</response>
+    /// <response code="504">请求大厅超时</response>
     /// <returns></returns>
     [HttpPost("Details")]
-    [ProducesResponseType<ILobbyServerDetailedV2>(200)]
+    [ProducesResponseType<ServerDetailsResponse>(200)]
     [ProducesResponseType<ResponseBase>(400)]
     [ProducesResponseType<ResponseBase>(404)]
     [Produces("application/json")]
     public Task<IActionResult> GetDetailsFromQuery([FromQuery] string id, [FromQuery] bool forceUpdate = false) => GetDetails(id, forceUpdate);
-
 
     /// <summary>
     /// 获取服务器列表
@@ -178,11 +188,12 @@ public class ServerController(
     {
         query ??= new();
 
-        bool isCache = false;
+        // 用序列化后的参数做缓存key: record里的数组是按引用比较的, 直接用query做key永远不会命中
+        string? cacheKey = null;
         if (query is { PlayerName: null, ServerName: null or { Value: null or "" }, Description: null, PageIndex: null or 0 })
         {
-            isCache = true;
-            if (memoryCache.TryGetValue(query, out ResponseBase? cache))
+            cacheKey = "ServerList:" + JsonSerializer.Serialize(query);
+            if (memoryCache.TryGetValue(cacheKey, out ResponseBase? cache))
             {
                 return cache!.ToJsonResult();
             }
@@ -210,14 +221,8 @@ public class ServerController(
         if (pageCount < 1)
             pageCount = 1;
 
-        if (pageIndex < 0)
-            pageIndex = 0;
-
-        var totalPageIndex = (int)Math.Ceiling((float)result.Count / pageCount) - 1;
-        if (pageIndex > totalPageIndex)
-            pageIndex = totalPageIndex;
-        if (totalPageIndex < 0)
-            totalPageIndex = 0;
+        var totalPageIndex = Math.Max((result.Count + pageCount - 1) / pageCount - 1, 0); // 没有结果时为0
+        pageIndex = Math.Clamp(pageIndex, 0, totalPageIndex);
 
         var current = result.Skip(pageCount * pageIndex).Take(pageCount).ToArray();
 
@@ -250,14 +255,10 @@ public class ServerController(
             return Problem();
         }
 
-        if (isCache && current.Length != 0)
+        if (cacheKey is not null && current.Length != 0)
         {
-            memoryCache.Set(query, response, new MemoryCacheEntryOptions()
-            {
-                AbsoluteExpirationRelativeToNow = TimeSpan.FromSeconds(10),
-                Size = 10,
-            });
-            _logger.LogInformation("GetServerList已缓存 {Params}", query);
+            memoryCache.Set(cacheKey, response, TimeSpan.FromSeconds(10));
+            _logger.LogDebug("GetServerList已缓存 {Params}", cacheKey);
         }
 
         return response.ToJsonResult();

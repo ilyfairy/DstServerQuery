@@ -22,20 +22,17 @@ public class StringArrayJsonConverter : JsonConverter<StringArray>
         {
             return new()
             {
-                Value = [reader.GetInt64().ToString()]
+                Value = [ToStringJsonConverter.ReadNumberText(ref reader)]
             };
         }
         else
         {
-            return JsonSerializer.Deserialize<StringArray>(ref reader, new JsonSerializerOptions()
-            {
-
-            });
+            return JsonSerializer.Deserialize<StringArray>(ref reader, options); // 使用MVC的选项, 属性名不区分大小写
         }
     }
 
     public override void Write(Utf8JsonWriter writer, StringArray value, JsonSerializerOptions options)
     {
-        JsonSerializer.Serialize(writer, value);
+        JsonSerializer.Serialize(writer, value, options);
     }
 }

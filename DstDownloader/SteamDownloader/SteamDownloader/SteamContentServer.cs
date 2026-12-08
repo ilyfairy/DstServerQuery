@@ -16,11 +16,12 @@ public record SteamContentServer
     [JsonPropertyName("cell_id")]
     public uint CellId { get; set; }
 
+    // Steam 有时返回小数 (例如 weighted_load: 160.5)
     [JsonPropertyName("load")]
-    public int Load { get; set; }
+    public double Load { get; set; }
 
     [JsonPropertyName("weighted_load")]
-    public int WeightedLoad { get; set; }
+    public double WeightedLoad { get; set; }
 
     [JsonPropertyName("num_entries_in_client_list")]
     public int NumEntriesInClientList { get; set; }

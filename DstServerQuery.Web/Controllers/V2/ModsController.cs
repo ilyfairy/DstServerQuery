@@ -1,13 +1,13 @@
-﻿using System.Text.RegularExpressions;
-using Asp.Versioning;
+﻿using Asp.Versioning;
 using DstDownloaders.Mods;
 using DstServerQuery.Models;
+using DstServerQuery.Web.Helpers.ServerQueryer;
 using DstServerQuery.Web.Models;
 using DstServerQuery.Web.Models.Http;
 using DstServerQuery.Web.Models.Http.Mods;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.Extensions.Caching.Memory;
+using SteamDownloader.WebApi.Interfaces;
 
 namespace DstServerQuery.Web.Controllers.V2;
 
@@ -15,17 +15,18 @@ namespace DstServerQuery.Web.Controllers.V2;
 [ApiVersion(2.0)]
 [Route("api/v{version:apiVersion}/[controller]")]
 [Produces("application/json")]
-[EnableRateLimiting("fixed")]
 public class ModsController(
             ILogger<ModsController> logger,
             LobbyServerManager LobbyDetailsManager,
-            DstModsFileService modsService,
+            IServiceProvider serviceProvider,
             IMemoryCache memoryCache) : ControllerBase
 {
     private readonly LobbyServerManager lobbyDetailsManager = LobbyDetailsManager;
-    private readonly DstModsFileService modsService = modsService;
+    // 模组服务只在配置启用时注册, 未启用时只有依赖它的接口不可用
+    private readonly DstModsFileService? modsService = serviceProvider.GetService<DstModsFileService>();
     private readonly ILogger _logger = logger;
 
+    private static JsonResult ModsServiceDisabled() => ResponseBase.From(new ResponseBase() { Error = "Mods service is disabled" }, 503);
 
     /// <summary>
     /// 获取指定平台Mods的信息和使用量
@@ -97,14 +98,31 @@ public class ModsController(
     /// <summary>
     /// 获取Mod信息
     /// </summary>
+    /// <response code="404">Mod不存在</response>
+    /// <response code="503">Mods服务未启用</response>
     /// <returns></returns>
     [HttpPost("GetModsInfo")]
     [ProducesResponseType<DstModsInfoResponse>(200)]
+    [ProducesResponseType<ResponseBase>(404)]
+    [ProducesResponseType<ResponseBase>(503)]
     public async Task<IActionResult> GetModInfo([FromBody] DstModsInfoRequest request)
     {
-        var info = await modsService.GetOrDownloadAsync(request.WorkshopId);
+        if (modsService is null)
+            return ModsServiceDisabled();
 
-        if (info is null)
+        DstModStore? info;
+        try
+        {
+            info = await modsService.GetOrDownloadAsync(request.WorkshopId, HttpContext.RequestAborted);
+        }
+        catch (Exception ex) when (!HttpContext.RequestAborted.IsCancellationRequested)
+        {
+            // 例如 "没有查询到指定Mod", 或者Steam请求失败
+            _logger.LogWarning("获取Mod信息失败 WorkshopId:{WorkshopId} {Error}", request.WorkshopId, ex.Message);
+            return ResponseBase.NotFound("Mod不存在或获取失败");
+        }
+
+        if (info?.SteamModInfo is null)
         {
             return ResponseBase.NotFound("Mod不存在");
         }
@@ -115,41 +133,43 @@ public class ModsController(
         }.ToJsonResult();
     }
 
-    private readonly char[] SortSplitChars = [',', '|', ';'];
+    private static readonly char[] SortSplitChars = [',', '|', ';'];
     /// <summary>
     /// 查询Mods
     /// </summary>
+    /// <response code="400">参数错误</response>
+    /// <response code="503">Mods服务未启用</response>
     /// <returns></returns>
     [HttpPost("QueryMods")]
     [ProducesResponseType<ModsQueryResponse>(200)]
+    [ProducesResponseType<ResponseBase>(400)]
+    [ProducesResponseType<ResponseBase>(503)]
     public IActionResult QueryMods([FromBody] QueryModsParams param)
     {
-        bool isCache = false;
-        if (param is
-            {
-                PageSize: null or 100, Text: null or "", PageIndex: 0 or 1,
-                Language: SteamDownloader.WebApi.Interfaces.PublishedFileServiceLanguage.English or SteamDownloader.WebApi.Interfaces.PublishedFileServiceLanguage.Chinese,
-            })
+        if (modsService is null)
+            return ModsServiceDisabled();
+
+        // 先规范化参数再做缓存key
+        param = param with
         {
-            isCache = true;
-            if (memoryCache.TryGetValue<ModsQueryResponse>(param, out var value))
-            {
-                return value!.ToJsonResult();
-            }
+            PageSize = Math.Clamp(param.PageSize ?? 100, 1, 1000),
+            PageIndex = Math.Max(param.PageIndex ?? 0, 0),
+        };
+        int pageSize = param.PageSize.Value;
+        int pageIndex = param.PageIndex.Value;
+
+        bool isCache = param is
+        {
+            PageSize: 100, Text: null or "", PageIndex: 0 or 1,
+            Language: PublishedFileServiceLanguage.English or PublishedFileServiceLanguage.Chinese,
+        };
+        if (isCache && memoryCache.TryGetValue<ModsQueryResponse>(param, out var value))
+        {
+            return value!.ToJsonResult();
         }
-
-        if (param.PageSize > 1000)
-            param.PageSize = 1000;
-
-        if (param.PageSize is null or < 0)
-            param.PageSize = 1;
-
-        if (param.PageIndex is null or < 0)
-            param.PageIndex = 0;
 
         var text = param.Text;
 
-        Regex? regex = null;
         Func<string?, bool> IsMatch;
         if (string.IsNullOrEmpty(text))
         {
@@ -157,192 +177,144 @@ public class ModsController(
         }
         else if (text.Length > 2 && text[0] == '/' && text[^1] == '/') // 如果是/正则/
         {
+            UserRegex regex;
             try
             {
-                regex = new Regex(text[1..^1], param.IgnoreCase is true ? RegexOptions.IgnoreCase : RegexOptions.None);
+                regex = new UserRegex(text[1..^1], param.IgnoreCase is true);
             }
-            catch (Exception)
+            catch (ArgumentException)
             {
                 return ResponseBase.BadRequest("正则表达式错误");
             }
-            IsMatch = v =>
-            {
-                if (v is null)
-                    return false;
-
-                return regex.IsMatch(v);
-            };
+            IsMatch = regex.IsMatch;
         }
         else
         {
             IsMatch = v => v?.Contains(text, param.IgnoreCase is true ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal) is true;
         }
 
-        //查询过滤器
-        QueryFilterResult QueryFunc(DstModStore v)
+        //查询过滤器, 返回搜索相关程度, null为不匹配
+        int? QueryFunc(DstModStore v)
         {
-            if (v == null)
-            {
-                throw new Exception("QueryFunc.arg1意外null");
-            }
+            // 没有Steam信息的无法显示
+            if (v.SteamModInfo is not { } steamModInfo || v.UpdatedTime is null)
+                return null;
+
             // 类型是必须满足的条件, 和搜索文字是 "并且" 的关系
             if (param.Type is DstModType.Client or DstModType.Server && v.ModInfoLua?.DstModType != param.Type)
-                return new QueryFilterResult(v, false, 0);
+                return null;
 
             if (string.IsNullOrEmpty(text))
-                return new QueryFilterResult(v, true, 0);
+                return 0;
 
-            if (v.SteamModInfo is null)
-                return new QueryFilterResult(v, false, 0);
-
-            var steamModInfo = v.SteamModInfo;
-
-            if (param.IsQueryWorkshopId is { })
-            {
-                if (ulong.TryParse(text, out var id) && v.WorkshopId == id)
-                    return new QueryFilterResult(v, true, 10);
-            }
+            if (param.IsQueryWorkshopId is true && ulong.TryParse(text, out var id) && v.WorkshopId == id)
+                return 10;
 
             if (param.IsQueryName is true
                 && (IsMatch(steamModInfo.Name)
                     || v.ExtInfo.MultiLanguage?.Any(v => IsMatch(v.Value.Name)) == true))
-                return new QueryFilterResult(v, true, 9);
+                return 9;
 
             if (param.IsQueryDescription is true
                 && (IsMatch(steamModInfo.Description)
                 || v.ExtInfo.MultiLanguage?.Any(v => IsMatch(v.Value.Description)) == true))
-                return new QueryFilterResult(v, true, 8);
+                return 8;
 
             if (param.IsQueryTag is true && steamModInfo.Tags?.Any(v => IsMatch(v)) is true)
-                return new QueryFilterResult(v, true, 7);
+                return 7;
 
             if (param.IsQueryAuthor is true && IsMatch(v.ModInfoLua?.Author))
-                return new QueryFilterResult(v, true, 6);
+                return 6;
 
-            return new QueryFilterResult(v, false, 0);
+            return null;
         }
 
-        var result = modsService.Cache
-            .AsParallel()
-            .Where(v => v != null)
-            .Select(QueryFunc!) // 抑制参数的可空警告
-            .Where(v => v.IsOk)
-            .Select(v =>
-            {
-                if (v.Store == null)
-                {
-                    throw new Exception("Store意外null");
-                }
-                v.WebModsInfo = new WebModsInfo(v.Store, param.Language);
-                return v;
-            })
-            .AsEnumerable();
-
-        //排序
-        if (string.IsNullOrWhiteSpace(param.Sort))
+        QueryFilterResult[] matched;
+        try
         {
-            if (string.IsNullOrEmpty(text))
-            {
-                result = result.OrderByDescending(v => v.WebModsInfo!.View.Views); // 访问量排序
-            }
-            else
-            {
-                result = result.OrderByDescending(v => v.Level); // 相关程度排序
-            }
+            matched = modsService.Cache
+                .AsParallel()
+                .Where(v => v != null)
+                .Select(v => QueryFunc(v!) is int level ? new QueryFilterResult(v!, level) : null)
+                .Where(v => v != null)
+                .ToArray()!;
         }
-        else
+        catch (Exception ex) when (UserRegex.IsTimeout(ex))
         {
-            var sorts = param.Sort.Split(SortSplitChars).Take(10);
-            foreach (var sort in sorts)
-            {
-                QueryModsParams.SortType sortType = QueryModsParams.SortType.Relevance;
-                bool isDesc = false;
-                if (sort[0] is '+' or '-')
-                {
-                    isDesc = sort[0] == '-';
-                    _ = Enum.TryParse(sort.AsSpan(1), out sortType);
-                }
-                else
-                {
-                    _ = Enum.TryParse(sort, out sortType);
-                }
-
-                IEnumerable<QueryFilterResult> SortSelector<T>(Func<QueryFilterResult, T> func)
-                    => isDesc ? result.OrderByDescending(func) : result.OrderBy(func);
-
-                result = sortType switch
-                {
-                    QueryModsParams.SortType.Relevance => result.OrderByDescending(v => v.Level),
-                    QueryModsParams.SortType.UpdateTime => SortSelector(v => v.WebModsInfo!.UpdateTime),
-                    QueryModsParams.SortType.CreatedTime => SortSelector(v => v.WebModsInfo!.CreatedTime),
-                    QueryModsParams.SortType.Name => SortSelector(v => v.WebModsInfo!.Name),
-                    QueryModsParams.SortType.WorkshopId => SortSelector(v => v.WebModsInfo!.WorkshopId),
-                    QueryModsParams.SortType.Size => SortSelector(v => v.WebModsInfo!.Size),
-                    QueryModsParams.SortType.Views => SortSelector(v => v.WebModsInfo!.View.Views),
-                    QueryModsParams.SortType.Subscriptions => SortSelector(v => v.WebModsInfo!.View.Subscriptions),
-                    QueryModsParams.SortType.Favorited => SortSelector(v => v.WebModsInfo!.View.Favorited),
-                    QueryModsParams.SortType.CommentsPublic => SortSelector(v => v.WebModsInfo!.View.CommentsPublic),
-                    _ => result,
-                };
-
-            }
+            return ResponseBase.BadRequest("正则匹配超时");
         }
 
-        List<WebModsInfoLite> list = new();
-        var or = result.GetEnumerator();
-        int count = 0;
-        var curSkip = 0;
-        var skip = param.PageIndex * param.PageSize;
-        while (or.MoveNext())
+        //排序, 第一个键是主排序
+        IOrderedEnumerable<QueryFilterResult>? ordered = null;
+        foreach (var sort in (param.Sort ?? "").Split(SortSplitChars, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Take(10))
         {
-            count++;
-            if (curSkip < skip)
-            {
-                curSkip++;
+            bool isDesc = sort[0] == '-';
+            if (!Enum.TryParse(sort.TrimStart('+', '-'), true, out QueryModsParams.SortType sortType))
                 continue;
-            }
-            if (list.Count < param.PageSize)
+            if (sortType is QueryModsParams.SortType.Relevance && sort[0] != '+')
+                isDesc = true; // 相关程度默认从高到低
+
+            Func<QueryFilterResult, object?> key = sortType switch
             {
-                list.Add(or.Current.WebModsInfo!);
-            }
+                QueryModsParams.SortType.UpdateTime => v => v.Store.UpdatedTime,
+                QueryModsParams.SortType.CreatedTime => v => v.Store.SteamModInfo!.CreatedTime,
+                QueryModsParams.SortType.Name => v => GetName(v.Store, param.Language),
+                QueryModsParams.SortType.WorkshopId => v => v.Store.WorkshopId,
+                QueryModsParams.SortType.Size => v => v.Store.ExtInfo.Size,
+                QueryModsParams.SortType.Views => v => v.Store.SteamModInfo!.Views,
+                QueryModsParams.SortType.Subscriptions => v => v.Store.SteamModInfo!.Subscriptions,
+                QueryModsParams.SortType.Favorited => v => v.Store.SteamModInfo!.Favorited,
+                QueryModsParams.SortType.CommentsPublic => v => v.Store.SteamModInfo!.CommentsPublic,
+                _ => v => v.Level,
+            };
+            ordered = (ordered, isDesc) switch
+            {
+                (null, false) => matched.OrderBy(key),
+                (null, true) => matched.OrderByDescending(key),
+                (_, false) => ordered.ThenBy(key),
+                (_, true) => ordered.ThenByDescending(key),
+            };
         }
-        var maxIndex = count / param.PageSize; // (int)MathF.Ceiling((float));
+        // 默认: 没有搜索文字时按访问量, 有时按相关程度
+        ordered ??= string.IsNullOrEmpty(text)
+            ? matched.OrderByDescending(v => v.Store.SteamModInfo!.Views)
+            : matched.OrderByDescending(v => v.Level);
+
+        // 只为当前页构造返回数据
+        var list = ordered.ThenBy(v => v.Store.WorkshopId)
+            .Skip(pageIndex * pageSize)
+            .Take(pageSize)
+            .Select(v => new WebModsInfoLite(v.Store, param.Language))
+            .ToArray();
+
         ModsQueryResponse response = new()
         {
             Mods = list,
-            PageIndex = param.PageIndex.Value,
-            Count = list.Count,
-            TotalCount = count,
-            MaxPageIndex = maxIndex.Value,
+            PageIndex = pageIndex,
+            Count = list.Length,
+            TotalCount = matched.Length,
+            MaxPageIndex = Math.Max((matched.Length + pageSize - 1) / pageSize - 1, 0),
         };
 
         if (isCache)
         {
-            memoryCache.Set(param, response, new MemoryCacheEntryOptions()
-            {
-                AbsoluteExpirationRelativeToNow = TimeSpan.FromSeconds(30),
-                Size = 10,
-            });
-            _logger.LogInformation("QueryMods已缓存 {Params}", param);
+            memoryCache.Set(param, response, TimeSpan.FromSeconds(30));
+            _logger.LogDebug("QueryMods已缓存 {Params}", param);
         }
 
         return response.ToJsonResult();
     }
 
-
-}
-
-
-file class QueryFilterResult(DstModStore store, bool isOk, int level)
-{
-    public DstModStore Store { get; set; } = store;
-
-    public bool IsOk { get; set; } = isOk;
-
     /// <summary>
-    /// 搜索相关程度(数字越高则越高)
+    /// 指定语言的名称, 和 <see cref="WebModsInfoLite"/> 的取法一致
     /// </summary>
-    public int Level { get; set; } = level;
-
-    public WebModsInfo? WebModsInfo { get; set; } = null;
+    private static string? GetName(DstModStore store, PublishedFileServiceLanguage? language)
+    {
+        if (language is { } lang && store.ExtInfo.MultiLanguage?.TryGetValue(lang, out var data) is true && data.Name is not null)
+            return data.Name;
+        return store.SteamModInfo?.Name;
+    }
 }
+
+
+file record QueryFilterResult(DstModStore Store, int Level); // Level: 搜索相关程度(数字越高则越高)

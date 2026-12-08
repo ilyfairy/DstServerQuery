@@ -100,7 +100,7 @@ public class DstDownloader : IDisposable
     {
         Directory.CreateDirectory(dir);
 
-        var appInfo = await Steam.GetProductInfoAsync(ServerAppId).ConfigureAwait(false);
+        var appInfo = await Steam.GetProductInfoAsync(ServerAppId, cancellationToken).ConfigureAwait(false);
         var depotsContent = appInfo.GetProductInfoDepotsSection();
 
         var depots = depotsContent.Where(v => v.Config?.Oslist is null or DepotsSection.OS.Unknow || v.Config.Oslist == platform);
@@ -125,7 +125,7 @@ public class DstDownloader : IDisposable
 
         foreach (var manifest in manifests)
         {
-            var depotKey = await Steam.GetDepotKeyAsync(ServerAppId, manifest.DepotID).ConfigureAwait(false);
+            var depotKey = await Steam.GetDepotKeyAsync(ServerAppId, manifest.DepotID, cancellationToken).ConfigureAwait(false);
 
             var flagsGroup = manifest.Files!.GroupBy(v => v.Flags.HasFlag(EDepotFileFlag.Directory));
             var dirs = flagsGroup.FirstOrDefault(v => v.Key is true);
@@ -135,12 +135,12 @@ public class DstDownloader : IDisposable
             {
                 foreach (var item in dirs)
                 {
-                    Directory.CreateDirectory(Path.Combine(dir, item.FileName));
+                    Directory.CreateDirectory(SteamHelper.GetSafeFullPath(dir, item.FileName));
                 }
             }
 
             if (files is null)
-                return;
+                continue;
 
             var sizeGroup = files.OrderByDescending(v => v.TotalSize).GroupBy(v => v.TotalSize switch
             {
@@ -172,10 +172,8 @@ public class DstDownloader : IDisposable
                 };
                 return Parallel.ForEachAsync(fileDatas, opt, async (fileData, cancellationToken) =>
                 {
-                    var fullPath = Path.Combine(dir, fileData.FileName);
-                    var d = Path.GetDirectoryName(fullPath)!;
-                    if (!Directory.Exists(d))
-                        Directory.CreateDirectory(d);
+                    var fullPath = SteamHelper.GetSafeFullPath(dir, fileData.FileName);
+                    Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
 
                     using FileStream fs = new(fullPath, FileMode.OpenOrCreate);
 
@@ -187,8 +185,11 @@ public class DstDownloader : IDisposable
                             downloadProgressCallback?.Invoke(new FileProgress(fileData, true, Interlocked.Add(ref completedFileSize, (long)fileData.TotalSize), Interlocked.Increment(ref completedFileCount), totalFileSize, totalFileCount));
                             return;
                         }
-                        fs.Seek(0, SeekOrigin.Begin);
                     }
+
+                    // 旧文件可能比新文件长, 先设置长度避免尾部残留
+                    fs.SetLength((long)fileData.TotalSize);
+                    fs.Position = 0;
 
                     await Steam.DownloadFileDataToStreamAsync(fs, manifest.DepotID, depotKey, fileData, cancellationToken).ConfigureAwait(false);
                     downloadProgressCallback?.Invoke(new FileProgress(fileData, false, Interlocked.Add(ref completedFileSize, (long)fileData.TotalSize), Interlocked.Increment(ref completedFileCount), totalFileSize, totalFileCount));
@@ -202,9 +203,9 @@ public class DstDownloader : IDisposable
     /// </summary>
     /// <param name="modId"></param>
     /// <returns></returns>
-    public async Task<SteamModInfo> GetModInfoAsync(ulong modId)
+    public async Task<SteamModInfo> GetModInfoAsync(ulong modId, CancellationToken cancellationToken = default)
     {
-        WorkshopFileDetails details = await Steam.GetPublishedFileAsync(AppId, modId).ConfigureAwait(false);
+        WorkshopFileDetails details = await Steam.GetPublishedFileAsync(AppId, modId, cancellationToken).ConfigureAwait(false);
         SteamModInfo mod = new(details);
         return mod;
     }
@@ -227,9 +228,9 @@ public class DstDownloader : IDisposable
     /// </summary>
     /// <param name="modIds"></param>
     /// <returns></returns>
-    public async Task<SteamModInfo[]?> GetModInfoAsync(ulong[] modIds)
+    public async Task<SteamModInfo[]?> GetModInfoAsync(ulong[] modIds, CancellationToken cancellationToken = default)
     {
-        ICollection<WorkshopFileDetails>? details = await Steam.GetPublishedFileAsync(AppId, modIds).ConfigureAwait(false);
+        ICollection<WorkshopFileDetails>? details = await Steam.GetPublishedFileAsync(AppId, modIds, cancellationToken).ConfigureAwait(false);
         if (details == null) return null;
 
         return details.Select(v => new SteamModInfo(v)).ToArray();
@@ -301,37 +302,34 @@ public class DstDownloader : IDisposable
     {
         fileUrl = FileUrlProxy?.Invoke(fileUrl) ?? fileUrl; // Proxy
 
-        var response = await Steam.HttpClient.GetAsync(fileUrl, cancellationToken).ConfigureAwait(false);
-        var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+        using var response = await Steam.HttpClient.GetAsync(fileUrl, cancellationToken).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+        using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
 
-        ZipArchive zip = new(stream, ZipArchiveMode.Read);
+        using ZipArchive zip = new(stream, ZipArchiveMode.Read);
         foreach (var item in zip.Entries)
         {
+            if (string.IsNullOrEmpty(item.Name)) // 目录条目
+                continue;
+
             if (pathSearchRegex is not null && Regex.IsMatch(item.FullName, pathSearchRegex) is false)
                 continue;
 
-            string path = Path.Combine(dir, item.FullName);
-            var c = Path.GetDirectoryName(path)!;
-            Directory.CreateDirectory(c);
+            string path = SteamHelper.GetSafeFullPath(dir, item.FullName); // 防止zip slip
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
 
             using FileStream fs = new(path, FileMode.OpenOrCreate);
 
             if (fs.Length == item.Length)
             {
                 using var tempStream = item.Open();
-                byte[] fsSha1 = SHA1.Create().ComputeHash(fs);
-                byte[] dwSha1 = SHA1.Create().ComputeHash(tempStream);
-                if (fsSha1.AsSpan().SequenceEqual(dwSha1))
+                if (SHA1.HashData(fs).AsSpan().SequenceEqual(SHA1.HashData(tempStream)))
                 {
                     continue;
                 }
             }
-            else
-            {
-                fs.SetLength(item.Length);
-                fs.Position = 0;
-            }
 
+            fs.SetLength(0);
             using var zipFileStream = item.Open();
             await zipFileStream.CopyToAsync(fs, cancellationToken).ConfigureAwait(false);
         }
@@ -345,7 +343,7 @@ public class DstDownloader : IDisposable
     /// <returns></returns>
     public async Task DownloadModToDirectoryAsync(ulong modId, string dir, CancellationToken cancellationToken = default)
     {
-        var info = await GetModInfoAsync(modId).ConfigureAwait(false);
+        var info = await GetModInfoAsync(modId, cancellationToken).ConfigureAwait(false);
         await DownloadModToDirectoryAsync(info, dir, cancellationToken).ConfigureAwait(false);
     }
 
@@ -358,7 +356,7 @@ public class DstDownloader : IDisposable
     /// <returns></returns>
     public async Task DownloadModToDirectoryAsync(ulong modId, string dir, [StringSyntax(StringSyntaxAttribute.Regex)] string pathSearchRegex, CancellationToken cancellationToken = default)
     {
-        var info = await GetModInfoAsync(modId).ConfigureAwait(false);
+        var info = await GetModInfoAsync(modId, cancellationToken).ConfigureAwait(false);
         await DownloadModToDirectoryAsync(info, dir, pathSearchRegex, cancellationToken).ConfigureAwait(false);
     }
 

@@ -84,8 +84,15 @@ public static class TrafficLimiterExtensions
                 }
             }
 
-            await next(httpContext);
-            await trafficMonitorStream.FlushAsync();
+            try
+            {
+                await next(httpContext);
+                await trafficMonitorStream.FlushAsync();
+            }
+            finally
+            {
+                httpContext.Features.Set(originStream); // next抛异常时也要恢复, 否则后面的异常处理会写到这个包装流
+            }
 
             TrafficChunk currentChunk = new()
             {
@@ -112,8 +119,6 @@ public static class TrafficLimiterExtensions
             //    Current = currentChunk,
             //    IsLimit = isLimit,
             //};
-
-            httpContext.Features.Set(originStream);
         });
 
         return applicationBuilder;

@@ -2,7 +2,6 @@
 using DstServerQuery.Web.Helpers.Console;
 using PrettyPrompt;
 using PrettyPrompt.Highlighting;
-using System.CommandLine.Parsing;
 
 namespace DstServerQuery.Web.Services;
 
@@ -18,7 +17,6 @@ public class CommandService(
 
     public async Task RunCommandLoopAsync()
     {
-        Command.BuildParser();
         CommandPromptCallbacks = new(Command, controllableConsoleSink);
 
         Prompt = new(Path.Join(AppContext.BaseDirectory, "history_command.txt"), CommandPromptCallbacks, null, new PromptConfiguration(
@@ -33,7 +31,7 @@ public class CommandService(
         {
             var result = await Prompt!.ReadLineAsync();
 
-            await Command.Parser!.InvokeAsync(result.Text);
+            await Command.InvokeAsync(result.Text);
             if (Command.IsExit || cts.Token.IsCancellationRequested)
             {
                 controllableConsoleSink.Enabled = true;

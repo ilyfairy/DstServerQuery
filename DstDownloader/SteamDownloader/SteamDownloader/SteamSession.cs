@@ -40,6 +40,12 @@ public partial class SteamSession : IDisposable
 
     public event EventHandler<SteamClient.DisconnectedCallback>? Disconnected;
     private EResult _connectionLoginResult;
+    private volatile bool _connectFailed;
+
+    /// <summary>
+    /// 连接Steam的总超时时间(包含重试)
+    /// </summary>
+    public TimeSpan ConnectTimeout { get; set; } = TimeSpan.FromSeconds(60);
 
     private readonly SemaphoreSlim _loginLock = new(1);
     private readonly object _contentServersLock = new();
@@ -82,6 +88,7 @@ public partial class SteamSession : IDisposable
 
         CallbackManager.Subscribe<SteamClient.DisconnectedCallback>(v =>
         {
+            _connectFailed = true;
             Disconnected?.Invoke(this, v);
         });
 
@@ -115,65 +122,49 @@ public partial class SteamSession : IDisposable
         if (SteamClient.IsConnected)
             return;
 
-        var lockTaken = false;
+        await _loginLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            await _loginLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-            lockTaken = true;
-            SteamClient.Connect();
-
-            await WaitForConnectionAsync(cancellationToken).ConfigureAwait(false);
-            if (SteamClient.IsConnected)
-                return;
-
-            if (!cancellationToken.IsCancellationRequested)
-            {
-                for (int i = 0; i < 2; i++)
-                {
-                    try
-                    {
-                        await ConnectWithoutLockAsync(cancellationToken).ConfigureAwait(false);
-                        return;
-                    }
-                    catch (ConnectionException)
-                    {
-                        await Task.Delay(500, cancellationToken).ConfigureAwait(false);
-                        continue;
-                    }
-                }
-                throw new ConnectionException("连接失败");
-            }
+            // 等锁期间可能已被其他调用者连接, 再次Connect会把刚建立的连接断开
+            await ConnectWithoutLockAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
-            if (lockTaken)
-                _loginLock.Release();
+            _loginLock.Release();
         }
     }
 
+    /// <summary>
+    /// 连接Steam, 失败后退避重试, 超过<see cref="ConnectTimeout"/>抛出<see cref="ConnectionException"/><br/>
+    /// 调用方需持有<see cref="_loginLock"/>
+    /// </summary>
     private async Task ConnectWithoutLockAsync(CancellationToken cancellationToken = default)
     {
-        if (SteamClient.IsConnected)
-            return;
-
-        SteamClient.Connect();
-        //await SteamClient.Connect(null, cancellationToken).ConfigureAwait(false);
-        //await SteamClient.WaitConnectionCallbackAsync().ConfigureAwait(false);
-        //CallbackManager.EnsureRunAllCallbacks();
-        await WaitForConnectionAsync(cancellationToken).ConfigureAwait(false);
-
-        if (SteamClient.IsConnected is false)
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(ConnectTimeout);
+        var delay = TimeSpan.FromSeconds(1);
+        try
         {
-            throw new ConnectionException("连接失败");
+            while (SteamClient.IsConnected is false)
+            {
+                // CMClient.Connect失败只会发DisconnectedCallback, 不会自动重连, 需要再次调用Connect
+                _connectFailed = false;
+                SteamClient.Connect();
+                while (SteamClient.IsConnected is false && _connectFailed is false)
+                {
+                    RunWaitAllCallbacks(timeoutCts.Token);
+                }
+
+                if (SteamClient.IsConnected)
+                    return;
+
+                await Task.Delay(delay, timeoutCts.Token).ConfigureAwait(false);
+                delay = TimeSpan.FromTicks(Math.Min(delay.Ticks * 2, TimeSpan.FromSeconds(10).Ticks));
+            }
         }
-    }
-
-    private async Task WaitForConnectionAsync(CancellationToken cancellationToken)
-    {
-        while (SteamClient.IsConnected is false)
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            RunWaitAllCallbacks(cancellationToken);
-            await Task.Yield();
+            throw new ConnectionException($"连接Steam超时({ConnectTimeout.TotalSeconds}s)");
         }
     }
 
@@ -236,11 +227,17 @@ public partial class SteamSession : IDisposable
         }
     }
 
-    private bool RemoveContentServer(SteamContentServer server)
+    /// <summary>
+    /// 只在网络错误时移除服务器, 数据错误(解密/长度不符)换服务器也没用; 列表移除空后<see cref="GetRandomCdnServer"/>会重新获取
+    /// </summary>
+    private void RemoveBadContentServer(SteamContentServer server, Exception exception)
     {
+        if (exception is not (HttpRequestException or IOException or TaskCanceledException))
+            return;
+
         lock (_contentServersLock)
         {
-            return ContentServers.Remove(server);
+            ContentServers.Remove(server);
         }
     }
 
@@ -356,10 +353,9 @@ public partial class SteamSession : IDisposable
         return result.DepotKey;
     }
 
+    // CDN下载只需要manifestRequestCode和depotKey, 不需要Steam连接, 所以这里不调用EnsureConnectionLogin
     public async Task<DepotManifest> GetDepotManifestEncryptedAsync(uint depotId, ulong manifestId, ulong manifestRequestCode, CancellationToken cancellationToken = default)
     {
-        await EnsureConnectionLogin(cancellationToken).ConfigureAwait(false);
-
         const uint MANIFEST_VERSION = 5;
 
         Exception? lastException = null;
@@ -368,57 +364,29 @@ public partial class SteamSession : IDisposable
             var server = await GetRandomCdnServer(cancellationToken).ConfigureAwait(false);
             Uri url = new(server.Url, $"/depot/{depotId}/manifest/{manifestId}/{MANIFEST_VERSION}/{manifestRequestCode}");
 
-            Stream stream;
-            nint unmanagedPtr = 0;
-
             try
             {
                 using var response = await HttpClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
                 response.EnsureSuccessStatusCode();
 
-                if (response.Content.Headers.ContentLength is long len)
-                {
-                    if (len >= 85000)
-                    {
-                        unsafe
-                        {
-                            unmanagedPtr = (nint)NativeMemory.Alloc((nuint)len);
-                            stream = new UnmanagedMemoryStream((byte*)unmanagedPtr, len, len, FileAccess.ReadWrite);
-                        }
-                    }
-                    else
-                    {
-                        stream = new MemoryStream((int)len);
-                    }
-                }
-                else
-                {
-                    stream = new MemoryStream();
-                }
+                using var stream = new MemoryStream();
                 await response.Content.CopyToAsync(stream, cancellationToken).ConfigureAwait(false);
                 stream.Position = 0;
 
                 using var zip = new ZipArchive(stream, ZipArchiveMode.Read);
                 var file = zip.Entries.First();
                 var bytes = new byte[file.Length];
-                await file.Open().ReadExactlyAsync(bytes, cancellationToken).ConfigureAwait(false);
+                using (var entryStream = file.Open())
+                {
+                    await entryStream.ReadExactlyAsync(bytes, cancellationToken).ConfigureAwait(false);
+                }
 
                 return DepotManifest.Deserialize(bytes);
             }
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested && i < 2)
             {
                 lastException = ex;
-                RemoveContentServer(server);
-            }
-            finally
-            {
-                if (unmanagedPtr != 0)
-                {
-                    unsafe
-                    {
-                        NativeMemory.Free((void*)unmanagedPtr);
-                    }
-                }
+                RemoveBadContentServer(server, ex);
             }
         }
 
@@ -427,8 +395,6 @@ public partial class SteamSession : IDisposable
 
     public async Task<DepotManifest> GetDepotManifestAsync(uint depotId, ulong manifestId, ulong manifestRequestCode, byte[] depotKey, CancellationToken cancellationToken = default)
     {
-        await EnsureConnectionLogin(cancellationToken).ConfigureAwait(false);
-
         var manifestInfo = await GetDepotManifestEncryptedAsync(depotId, manifestId, manifestRequestCode, cancellationToken).ConfigureAwait(false);
         manifestInfo.DecryptFilenames(depotKey);
         return manifestInfo;
@@ -467,8 +433,6 @@ public partial class SteamSession : IDisposable
 
     public async Task<byte[]> DownloadChunkDataAsync(uint depotId, DepotManifest.ChunkData chunkData, byte[] depotKey, byte[] dest, CancellationToken cancellationToken = default)
     {
-        await EnsureConnectionLogin(cancellationToken).ConfigureAwait(false);
-
         Exception? lastException = null;
         for (int i = 0; i < 3; i++)
         {
@@ -500,7 +464,7 @@ public partial class SteamSession : IDisposable
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested && i < 2)
             {
                 lastException = ex;
-                RemoveContentServer(server);
+                RemoveBadContentServer(server, ex);
             }
         }
 
@@ -520,15 +484,15 @@ public partial class SteamSession : IDisposable
     /// <param name="pubFileId">Id</param>
     /// <returns></returns>
     /// <exception cref="Exception"></exception>
-    public async Task<WorkshopFileDetails> GetPublishedFileAsync(uint appId, ulong pubFileId)
+    public async Task<WorkshopFileDetails> GetPublishedFileAsync(uint appId, ulong pubFileId, CancellationToken cancellationToken = default)
     {
-        await EnsureConnectionLogin().ConfigureAwait(false);
+        await EnsureConnectionLogin(cancellationToken).ConfigureAwait(false);
 
         var request = new CPublishedFile_GetDetails_Request();
         request.appid = appId;
         request.publishedfileids.Add(pubFileId);
 
-        var result = await _publishedFile.GetDetails(request).ToTask().ConfigureAwait(false);
+        var result = await _publishedFile.GetDetails(request).ToTask().WaitAsync(cancellationToken).ConfigureAwait(false);
 
         if (result.Result != EResult.OK)
         {
@@ -539,15 +503,15 @@ public partial class SteamSession : IDisposable
         return response.publishedfiledetails.First().ToWorkshopFileDetails();
     }
 
-    public async Task<ICollection<WorkshopFileDetails>> GetPublishedFileAsync(uint appId, ulong[] pubFileIds)
+    public async Task<ICollection<WorkshopFileDetails>> GetPublishedFileAsync(uint appId, ulong[] pubFileIds, CancellationToken cancellationToken = default)
     {
-        await EnsureConnectionLogin().ConfigureAwait(false);
+        await EnsureConnectionLogin(cancellationToken).ConfigureAwait(false);
 
         var request = new CPublishedFile_GetDetails_Request();
         request.appid = appId;
         request.publishedfileids.AddRange(pubFileIds);
 
-        var result = await _publishedFile.GetDetails(request).ToTask().ConfigureAwait(false);
+        var result = await _publishedFile.GetDetails(request).ToTask().WaitAsync(cancellationToken).ConfigureAwait(false);
 
         if (result.Result != EResult.OK)
         {

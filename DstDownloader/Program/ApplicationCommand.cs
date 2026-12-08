@@ -19,7 +19,10 @@ public class ApplicationCommand : RootCommand
     public AppConfig AppConfig { get; set; }
 
     private readonly string ServerDirDefault = "DoNot Starve Together Dedicated Server";
-    public readonly string ConfigPath = "config.json";
+    // token等于登录凭据, 放在用户目录而不是当前目录
+    public readonly string ConfigPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "DstDownloader", "config.json");
+    private const string LegacyConfigPath = "config.json";
+    private const string PasswordEnvironmentVariable = "STEAM_PASSWORD";
 
     public ApplicationCommand(DstDownloader dst) : base("饥荒联机版下载器")
     {
@@ -31,7 +34,8 @@ public class ApplicationCommand : RootCommand
 
         try
         {
-            AppConfig = JsonSerializer.Deserialize<AppConfig>(File.ReadAllText(ConfigPath)) ?? new();
+            var path = File.Exists(ConfigPath) ? ConfigPath : LegacyConfigPath; // 兼容旧版本保存在当前目录的配置
+            AppConfig = JsonSerializer.Deserialize<AppConfig>(File.ReadAllText(path)) ?? new();
         }
         catch (Exception)
         {
@@ -58,7 +62,7 @@ public class ApplicationCommand : RootCommand
     private void AddAllCommand()
     {
         binder.UserName = new("--username", "Steam账号");
-        binder.Password = new("--password", "Steam密码");
+        binder.Password = new("--password", $"Steam密码  也可以通过环境变量{PasswordEnvironmentVariable}传入, 都没有时会提示输入");
         binder.AccessToken = new("--access-token", "登录Token  通过账号密码登录后会自动保存到配置文件, 之后会自动从配置文件中读取");
         AddOption(binder.UserName);
         AddOption(binder.Password);
@@ -169,63 +173,87 @@ public class ApplicationCommand : RootCommand
         if (dst.Steam.SteamClient.IsConnected && dst.Steam.Authentication.Logged)
             return null;
 
-        CancellationTokenSource cts = new();
-        cts.CancelAfter(Timeout.InfiniteTimeSpan);
-
         args.UserName ??= AppConfig.UserName;
         args.AccessToken ??= AppConfig.AccessToken;
 
-        Func<Task> loginAction;
-
         var hasUserName = !string.IsNullOrWhiteSpace(args.UserName);
-        if (hasUserName && !string.IsNullOrWhiteSpace(args.AccessToken))
+        var hasAccessToken = !string.IsNullOrWhiteSpace(args.AccessToken);
+        if (hasUserName && !hasAccessToken && string.IsNullOrWhiteSpace(args.Password))
         {
-            Console.WriteLine("正在使用AccessToken登录...");
-            loginAction = () => dst.LoginAsync(args.UserName!, args.AccessToken, cts.Token).ContinueWith(task =>
-            {
-                Console.WriteLine("登录成功");
-            });
-        }
-        else if (hasUserName && !string.IsNullOrWhiteSpace(args.Password))
-        {
-            Console.WriteLine("正在使用账号密码登录...");
-            loginAction = () => dst.LoginAsync(args.UserName!, args.Password, true, cts.Token).ContinueWith(task =>
-            {
-                AppConfig.AccessToken = dst.AccessToken;
-                File.WriteAllText(ConfigPath, JsonSerializer.Serialize(AppConfig));
-                Console.WriteLine("登录成功  已保存AccessToken至config.json");
-            });
-        }
-        else
-        {
-            Console.WriteLine("正在匿名登录...");
-            loginAction = () => dst.LoginAsync(cts.Token).ContinueWith(task =>
-            {
-                Console.WriteLine("登录成功");
-            });
+            args.Password = Environment.GetEnvironmentVariable(PasswordEnvironmentVariable);
+            if (string.IsNullOrWhiteSpace(args.Password) && !Console.IsInputRedirected)
+                args.Password = ReadPassword();
         }
 
+        // 包含可能需要的手机令牌输入时间
+        using CancellationTokenSource cts = new(TimeSpan.FromMinutes(3));
         try
         {
-            await loginAction();
+            if (hasUserName && hasAccessToken)
+            {
+                Console.WriteLine("正在使用AccessToken登录...");
+                await dst.LoginAsync(args.UserName!, args.AccessToken!, cts.Token);
+                Console.WriteLine("登录成功");
+            }
+            else if (hasUserName && !string.IsNullOrWhiteSpace(args.Password))
+            {
+                Console.WriteLine("正在使用账号密码登录...");
+                await dst.LoginAsync(args.UserName!, args.Password, true, cts.Token);
+                if (dst.AccessToken is { } token)
+                {
+                    AppConfig.UserName = args.UserName;
+                    AppConfig.AccessToken = token;
+                    SaveConfig();
+                    Console.WriteLine($"登录成功  已保存AccessToken至{ConfigPath}");
+                }
+                else
+                {
+                    Console.WriteLine("登录成功");
+                }
+            }
+            else
+            {
+                Console.WriteLine("正在匿名登录...");
+                await dst.LoginAsync(cts.Token);
+                Console.WriteLine("登录成功");
+            }
         }
-        catch (Exception)
+        catch (Exception e)
         {
-            Console.WriteLine("登录失败, 正在重新登录...");
-            try
-            {
-                cts = new();
-                cts.CancelAfter(TimeSpan.FromSeconds(10));
-                await loginAction();
-            }
-            catch (Exception)
-            {
-                Console.WriteLine("登录失败");
-                return -1;
-            }
+            // 连接/登录的临时性错误库里已经重试过了
+            Console.WriteLine($"登录失败: {(e is OperationCanceledException ? "超时" : e.Message)}");
+            return -1;
         }
 
         return null;
+    }
+
+    private void SaveConfig()
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(ConfigPath)!);
+        File.WriteAllText(ConfigPath, JsonSerializer.Serialize(AppConfig));
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(ConfigPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+    }
+
+    private static string ReadPassword()
+    {
+        Console.Write("Steam密码: ");
+        var sb = new System.Text.StringBuilder();
+        while (Console.ReadKey(intercept: true) is var key && key.Key != ConsoleKey.Enter)
+        {
+            if (key.Key == ConsoleKey.Backspace)
+            {
+                if (sb.Length > 0)
+                    sb.Length--;
+            }
+            else if (!char.IsControl(key.KeyChar))
+            {
+                sb.Append(key.KeyChar);
+            }
+        }
+        Console.WriteLine();
+        return sb.ToString();
     }
 
     public async Task<int?> GetCdnServers(CommandArgs args)
