@@ -623,7 +623,7 @@ public partial class LobbyServerQueryerV2
         };
         current = op switch
         {
-            "" or "==" or "" => current.Where(v => func(v.DaysInfo) == daysInSeason),
+            "=" or "==" or "" => current.Where(v => func(v.DaysInfo) == daysInSeason),
             ">" => current.Where(v => func(v.DaysInfo) > daysInSeason),
             ">=" => current.Where(v => func(v.DaysInfo) >= daysInSeason),
             "<" => current.Where(v => func(v.DaysInfo) < daysInSeason),
