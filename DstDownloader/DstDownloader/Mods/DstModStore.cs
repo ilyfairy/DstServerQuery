@@ -19,6 +19,15 @@ public class DstModStore
 
     public ModInfoLua? ModInfoLua { get; set; }
 
+    /// <summary>
+    /// 客户端模组还是服务器模组. 以modinfo.lua的client_only_mod为准,
+    /// 没有解析过的 (旧缓存, 解析失败, 没有modinfo.lua) 看创意工坊标签, 上传时会按modinfo.lua自动加client_only_mod标签
+    /// </summary>
+    [JsonIgnore]
+    public DstModType ModType => (ModInfoLua?.ClientOnlyMod ?? SteamModInfo?.Tags?.Contains("client_only_mod")) is true
+        ? DstModType.Client
+        : DstModType.Server;
+
     public string? ModInfoLuaSHA1 { get; set; } // null时无效, "0"时没有modinfo.lua
     public string? ModMainLuaSHA1 { get; set; } // null时无效, "0"时没有modmain.lua
     public ulong WorkshopId { get; set; }

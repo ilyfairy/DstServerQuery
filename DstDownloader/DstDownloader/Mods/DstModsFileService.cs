@@ -1096,6 +1096,8 @@ public class DstModsFileService : IDisposable
                 Version = env["version"]?.ToString(),
                 ApiVersion = ToInt(env["api_version"]),
                 ApiVersionDst = ToInt(env["api_version_dst"]),
+                ClientOnlyMod = env["client_only_mod"] as bool?,
+                ServerOnlyMod = env["server_only_mod"] as bool?,
                 ConfigurationOptions = configuration_options is null ? null : ParseOptions(configuration_options),
             };
         }

@@ -1,5 +1,4 @@
 ﻿using System.ComponentModel;
-using System.Text.Json.Serialization;
 
 namespace DstDownloaders.Mods;
 
@@ -34,23 +33,6 @@ public class ModInfoLua
 
     [Description("server_only_mod")]
     public bool? ServerOnlyMod { get; set; }
-
-    [JsonIgnore]
-    public DstModType DstModType
-    {
-        get
-        {
-            if (ClientOnlyMod == true)
-            {
-                return DstModType.Client;
-            }
-            else
-            {
-                return DstModType.Server;
-            }
-        }
-    }
-
 
     [Description("configuration_options")]
     public DstConfigurationOption[]? ConfigurationOptions { get; set; }

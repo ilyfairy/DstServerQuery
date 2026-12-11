@@ -201,7 +201,7 @@ public class ModsController(
                 return null;
 
             // 类型是必须满足的条件, 和搜索文字是 "并且" 的关系
-            if (param.Type is DstModType.Client or DstModType.Server && v.ModInfoLua?.DstModType != param.Type)
+            if (param.Type is DstModType.Client or DstModType.Server && v.ModType != param.Type)
                 return null;
 
             if (string.IsNullOrEmpty(text))
